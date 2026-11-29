@@ -6,18 +6,20 @@
 #   benches/compare.sh                    # every case
 #   CPUS=2,3 ROUNDS=5 benches/compare.sh
 #
-# Every case runs once a round, in turns, ROUNDS rounds, under `sudo -n perf stat` when it
-# can, so that a busy moment of the machine falls on all of them; the run with the lowest
-# time a message gives the row: its time, and its cycles and instructions, user and kernel,
-# divided by its messages (the setup of a run is under a thousandth of them). Without perf
-# they are "-". The allocations and their octets are counted by the allocator of the Rust
+# Every case runs once a round, in turns, ROUNDS rounds (10 by default), under `sudo -n
+# perf stat` when it can, so that a busy moment of the machine falls on all of them. A row
+# has the median time a message of the rounds and their spread, the lowest and the highest,
+# and the median of the cycles and the instructions, user and kernel, divided by the
+# messages of a run (the setup of a run is under a thousandth of them); without perf they
+# are "-". The time against this crate's `send` and `recv` is the ratio of the medians,
+# given only where the two spreads do not overlap. The allocations and their octets are counted by the allocator of the Rust
 # program; the C program allocates nothing in its loops. The peak is the resident memory of
 # the process.
 # It prints a Markdown table, with the load of the machine.
 set -eu
 cd "$(dirname "$0")/compare"
 CPUS=${CPUS:-2,3}
-ROUNDS=${ROUNDS:-3}
+ROUNDS=${ROUNDS:-10}
 cargo build --release --locked --quiet
 target=$(cargo metadata --format-version 1 --no-deps |
     sed 's/.*"target_directory":"\([^"]*\)".*/\1/')
@@ -89,28 +91,43 @@ while [ "$round" -lt "$ROUNDS" ]; do
     round=$((round + 1))
 done
 
-echo "Load average $before before and $(cut -d' ' -f1-3 /proc/loadavg) after; CPUs $CPUS; the fastest of $ROUNDS runs in turns."
+echo "Load average $before before and $(cut -d' ' -f1-3 /proc/loadavg) after; CPUs $CPUS; the median of $ROUNDS runs in turns."
 echo
-echo "| Case | Implementation | ns a message | Cycles | Instructions | Allocations | Octets allocated | Peak memory | Time ÷ oxirush-sctp |"
-echo "|---|---|---:|---:|---:|---:|---:|---:|---:|"
-# The fastest run of each case, in the order of the cases; a case that never ran fails
+echo "| Case | Implementation | ns a message | Lowest and highest | Cycles | Instructions | Allocations | Octets allocated | Peak memory | Time ÷ oxirush-sctp |"
+echo "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+# The median of each case, in the order of the cases; a case that never ran fails
 awk -F'|' '
+    function median(key, field,    list, count, i, j, t) {
+        count = 0
+        for (i = 1; i <= runs[key]; i++) list[++count] = value[key, i, field]
+        for (i = 2; i <= count; i++)
+            for (j = i; j > 1 && list[j - 1] + 0 > list[j] + 0; j--) {
+                t = list[j]; list[j] = list[j - 1]; list[j - 1] = t
+            }
+        return count % 2 ? list[(count + 1) / 2] : (list[count / 2] + list[count / 2 + 1]) / 2
+    }
     {
         key = $1 "|" $2 "|" $3 "|" $4
         if (!(key in seen)) { seen[key] = 1; order[++n] = key }
-        if ($5 ~ /fails/) { if (!(key in best)) failed[key] = $5; next }
-        if (!(key in best) || $5 + 0 < time[key] + 0) { best[key] = $0; time[key] = $5 }
-        if ($4 == "oxirush-sctp" && (!(($1 "|" $2 "|" $3) in ours) || $5 + 0 < ours[$1 "|" $2 "|" $3] + 0)) ours[$1 "|" $2 "|" $3] = $5
+        if ($5 ~ /fails/) { if (!(key in runs)) failed[key] = $5; next }
+        r = ++runs[key]
+        for (f = 5; f <= 10; f++) value[key, r, f] = $f
+        if (r == 1 || $5 + 0 < low[key]) low[key] = $5 + 0
+        if (r == 1 || $5 + 0 > high[key]) high[key] = $5 + 0
     }
     END {
         for (i = 1; i <= n; i++) {
             key = order[i]
             split(key, k, "|")
             name = (k[1] == "pingpong") ? "ping-pong, " k[2] " octets" : k[2] " octets, " k[3] (k[3] == 1 ? " association" : " associations")
-            if (!(key in best)) { printf "| %s | %s | %s | | | | | | |\n", name, k[4], failed[key]; continue }
-            split(best[key], f, "|")
-            case_key = k[1] "|" k[2] "|" k[3]
-            ratio = (case_key in ours) ? sprintf("%.2f", f[5] / ours[case_key]) : "-"
-            printf "| %s | %s | %s | %s | %s | %s | %s | %.1f MiB | %s |\n", name, k[4], f[5], f[6], f[7], f[8], f[9], f[10] / 1024, ratio
+            if (!(key in runs)) { printf "| %s | %s | %s | | | | | | | |\n", name, k[4], failed[key]; continue }
+            ours = k[1] "|" k[2] "|" k[3] "|oxirush-sctp"
+            ratio = "-"
+            if (ours in runs && key != ours)
+                ratio = (low[key] > high[ours] || high[key] < low[ours]) ? sprintf("%.2f", median(key, 5) / median(ours, 5)) : "spreads overlap"
+            printf "| %s | %s | %.0f | %s to %s | %s | %s | %s | %s | %.1f MiB | %s |\n", name, k[4], median(key, 5), low[key], high[key],
+                value[key, 1, 6] == "-" ? "-" : sprintf("%.0f", median(key, 6)),
+                value[key, 1, 7] == "-" ? "-" : sprintf("%.0f", median(key, 7)),
+                median(key, 8), median(key, 9), median(key, 10) / 1024, ratio
         }
     }' "$rows"

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Messages a second and CPU a message through SCTP associations over loopback, one message
-# a call against batches, each case run ROUNDS times in turns: the median of each.
+# a call against batches, each case run ROUNDS times (10 by default) in turns: the median of
+# each, and the lowest and the highest rate.
 #
 #   benches/throughput.sh                 # every case, 200 octets
 #   OCTETS="100 400" benches/throughput.sh
@@ -12,7 +13,7 @@
 set -eu
 cd "$(dirname "$0")"
 CPUS=${CPUS:-2,3}
-ROUNDS=${ROUNDS:-3}
+ROUNDS=${ROUNDS:-10}
 OCTETS=${OCTETS:-200}
 cargo build --release --quiet --bin throughput
 program=$(cargo metadata --format-version 1 --no-deps |
@@ -59,14 +60,15 @@ done
 
 echo "Load average $before before and $(cut -d' ' -f1-3 /proc/loadavg) after, $ROUNDS rounds, CPUs $CPUS."
 echo
-echo "| Octets | Scenario | Associations | Batch | Messages/s | CPU µs/message |"
-echo "|---:|---|---:|---|---:|---:|"
+echo "| Octets | Scenario | Associations | Batch | Messages/s | Lowest and highest | CPU µs/message |"
+echo "|---:|---|---:|---|---:|---:|---:|"
 # The median of each case, in the order of the cases
 echo "$cases" | while read -r scenario associations messages batch; do
     for octets in $OCTETS; do
         grep "^$octets $scenario $associations $batch " "$results" >"$results.case" || true
-        rate=$(cut -d' ' -f5 "$results.case" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
-        cpu=$(cut -d' ' -f6 "$results.case" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
-        echo "| $octets | $scenario | $associations | $batch | $rate | $cpu |"
+        rate=$(cut -d' ' -f5 "$results.case" | sort -n | awk '{a[NR]=$1} END {print NR % 2 ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2}')
+        cpu=$(cut -d' ' -f6 "$results.case" | sort -n | awk '{a[NR]=$1} END {print NR % 2 ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2}')
+        spread=$(cut -d' ' -f5 "$results.case" | sort -n | awk 'NR == 1 { low = $1 } { high = $1 } END { print low " to " high }')
+        echo "| $octets | $scenario | $associations | $batch | $rate | $spread | $cpu |"
     done
 done
