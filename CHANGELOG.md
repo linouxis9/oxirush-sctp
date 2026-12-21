@@ -25,8 +25,8 @@ Calls that waited for ever, or for too long:
 - `send` returns `BrokenPipe` at once while the association shuts down. With a full send buffer it
   waited for the peer.
 - `send` on an endpoint returns `BrokenPipe` when its association ends. If the send buffer was full,
-  it waited for ever, and so did the sends to other peers. With 0.2.0, subscribe to
-  `Event::Association`.
+  it waited for ever, and so did the sends to other peers. With 0.2.0, send from one task and
+  subscribe to `Event::Association`, which avoids most of these cases.
 - `send` fails if the association ended before `accept` returned its socket. It waited for ever.
 - `recv` returns `None` on a socket that `ConnectedSocket::try_from` made after this side had shut the
   association down. It could wait for ever.
