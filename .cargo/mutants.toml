@@ -45,8 +45,8 @@ exclude_re = [
     'src/internal/sys/message\.rs:\d+:17: replace > with >= in ancillary_info$',
     # The end of an association that was shut down is told apart from the errors that
     # end one by a number that is no error number: -1 or 1, EPERM, which ends no
-    # association (`SHUT_DOWN`).
-    'src/internal\.rs:\d+:\d+: delete -$',
+    # association (`END_OF_STREAM`).
+    'src/internal/ends\.rs:\d+:\d+: delete -$',
     # The EINVAL of the status of an association whose connect failed is said as
     # ECONNREFUSED: Linux sets SO_ERROR before it deletes such an association, and the
     # loop reads SO_ERROR first, so only a failure between the two calls reaches it.

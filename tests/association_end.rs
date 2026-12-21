@@ -9,16 +9,63 @@ use std::sync::Arc;
 use std::time::Duration;
 
 async fn pair() -> (ConnectedSocket, ConnectedSocket) {
+    pair_with_buffers(None).await
+}
+
+/// `pair` with a send buffer and a receive buffer of `octets`.
+async fn pair_with_buffers(octets: Option<usize>) -> (ConnectedSocket, ConnectedSocket) {
     let socket = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let listener = socket.listen(1).unwrap();
     let client = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    if let Some(octets) = octets {
+        socket.options().set_recv_buffer_size(octets).unwrap();
+        client.options().set_send_buffer_size(octets).unwrap();
+        client.options().set_nodelay(true).unwrap();
+    }
+    let listener = socket.listen(1).unwrap();
     let client = client
         .connect(listener.local_addr().unwrap())
         .await
         .unwrap();
     let (peer, _) = listener.accept().await.unwrap();
     (client, peer)
+}
+
+/// Sends until the send buffer is full and stays full: the peer reads nothing.
+async fn fill(socket: &ConnectedSocket) {
+    let mut waits = 0;
+    while waits < 3 {
+        let sent = socket.send(&[7; 1000], SendOptions::new());
+        match tokio::time::timeout(Duration::from_millis(250), sent).await {
+            Ok(sent) => {
+                sent.unwrap();
+                waits = 0;
+            }
+            Err(_) => waits += 1,
+        }
+    }
+}
+
+/// Runs `test` on a runtime of one thread, and fails if it takes more than 20 s. A task that
+/// blocks the runtime cannot end the test by a timeout of Tokio.
+fn on_one_thread<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test());
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(Duration::from_secs(20)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the runtime is blocked"),
+        _ => {
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
 }
 
 type Received = std::io::Result<Option<NotificationOrData>>;
@@ -362,6 +409,53 @@ async fn a_shutdown_of_both_directions_ends_both() {
         std::io::ErrorKind::BrokenPipe
     );
     assert!(is_end(&recv(&peer).await));
+}
+
+/// Sends one message in the way of `kind`: `send`, `send_many` or `poll_send`.
+async fn send_by(kind: usize, socket: &ConnectedSocket) -> std::io::Result<()> {
+    let options = SendOptions::new();
+    match kind {
+        0 => socket.send(b"late", options).await,
+        1 => socket.send_many(&[(b"late", options)]).await.map(|_| ()),
+        _ => std::future::poll_fn(|cx| socket.poll_send(cx, b"late", options)).await,
+    }
+}
+
+/// This side shuts down while the send buffer is full and the peer reads nothing: the sends
+/// that wait end, and later sends do not wait. The other tasks of the thread go on.
+#[test]
+fn a_shutdown_with_a_full_send_buffer_ends_every_send() {
+    for how in [Shutdown::Write, Shutdown::Both] {
+        on_one_thread(move || async move {
+            let (client, _peer) = pair_with_buffers(Some(8192)).await;
+            fill(&client).await;
+            let client = Arc::new(client);
+            let waiting: Vec<_> = (0..3)
+                .map(|kind| {
+                    let client = client.clone();
+                    tokio::spawn(async move { send_by(kind, &client).await })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.shutdown(how).unwrap();
+            let bound = Duration::from_secs(5);
+            for (kind, task) in waiting.into_iter().enumerate() {
+                let sent = tokio::time::timeout(bound, task).await;
+                let error = sent
+                    .unwrap_or_else(|_| panic!("send {kind} still waits after {how:?}"))
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{how:?}");
+            }
+            for kind in 0..3 {
+                let sent = tokio::time::timeout(bound, send_by(kind, &client)).await;
+                let error = sent
+                    .unwrap_or_else(|_| panic!("send {kind} waits after {how:?}"))
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{how:?}");
+            }
+        });
+    }
 }
 
 #[tokio::test]
