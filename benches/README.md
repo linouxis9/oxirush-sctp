@@ -7,9 +7,10 @@ module of the kernel (`sudo modprobe sctp`).
 |---------|----------|
 | `cargo bench --bench messages` | One message at a time, of 64 octets to 64 KiB |
 | `./throughput.sh` | Messages a second, on two threads |
-| `./compare.sh` | This crate, a C program and four other crates |
+| `./compare.sh` | This crate, a C program, lksctp-tools and four other crates |
 
 `CPUS=2,3 ROUNDS=3` before a script chooses the cores and the number of rounds.
+`compare.sh` needs the library of lksctp-tools (`libsctp-dev`).
 
 ## Figures
 

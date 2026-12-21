@@ -1,7 +1,8 @@
 #!/bin/sh
-# oxirush-sctp beside a program in C on the kernel's sockets (compare/sctp.c) and the SCTP
-# crates of crates.io that run here, at the versions that compare/Cargo.toml pins, through
-# the same loops over loopback (compare/src/main.rs says which).
+# oxirush-sctp beside a program in C on the kernel's sockets and on lksctp-tools (compare/sctp.c),
+# and the SCTP crates of crates.io that run here, at the versions that compare/Cargo.toml pins,
+# through the same loops over loopback (compare/src/main.rs says which). It needs the headers and
+# the library of lksctp-tools (libsctp-dev).
 #
 #   benches/compare.sh                    # every case
 #   CPUS=2,3 ROUNDS=5 benches/compare.sh
@@ -25,21 +26,22 @@ target=$(cargo metadata --format-version 1 --no-deps |
     sed 's/.*"target_directory":"\([^"]*\)".*/\1/')
 rust=$target/release/oxirush-sctp-compare
 c=$target/release/sctp-c
-cc -O2 -pthread -o "$c" sctp.c
+cc -O2 -pthread -o "$c" sctp.c -lsctp
 perf=yes
 sudo -n perf stat -e cycles true >/dev/null 2>&1 || perf=no
 
 # case octets messages associations, then the implementations
-cases='pingpong 200 200000 1 c oxirush-sctp tokio-sctp async-sctp lksctp sctp-rs
-pingpong 16384 40000 1 c oxirush-sctp tokio-sctp async-sctp lksctp sctp-rs
-stream 200 600000 1 c c-many oxirush-sctp oxirush-sctp-many tokio-sctp async-sctp lksctp sctp-rs
-stream 200 600000 100 c c-many oxirush-sctp oxirush-sctp-many tokio-sctp async-sctp lksctp sctp-rs'
+cases='pingpong 200 200000 1 c lksctp-tools oxirush-sctp tokio-sctp async-sctp lksctp sctp-rs
+pingpong 16384 40000 1 c lksctp-tools oxirush-sctp tokio-sctp async-sctp lksctp sctp-rs
+stream 200 600000 1 c lksctp-tools c-many oxirush-sctp oxirush-sctp-many tokio-sctp async-sctp lksctp sctp-rs
+stream 200 600000 100 c lksctp-tools c-many oxirush-sctp oxirush-sctp-many tokio-sctp async-sctp lksctp sctp-rs'
 
 # The command of an implementation for a case of `messages`
 program_of() { # implementation case octets messages associations
     case $1 in
     c) echo "$c $2 $3 $4 $5" ;;
     c-many) echo "$c $2-many $3 $4 $5" ;;
+    lksctp-tools) echo "$c $2-library $3 $4 $5" ;;
     *) echo "$rust $1 $2 $3 $4 $5" ;;
     esac
 }

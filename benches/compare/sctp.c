@@ -1,8 +1,9 @@
 /* The loops of compare.rs in C, on the sockets of the kernel: the floor for a binding of
- * them. `../compare.sh` builds it with `cc -O2 -pthread`.
+ * them. `../compare.sh` builds it with `cc -O2 -pthread` and `-lsctp`.
  *
  *   sctp pingpong <octets> <messages>
  *   sctp stream <octets> <messages> <associations>
+ *   sctp pingpong-library, sctp stream-library: the same
  *   sctp stream-many <octets> <messages> <associations>
  *
  * `pingpong` sends a message with `sendmsg` and SCTP_SNDINFO on one end of an association and
@@ -10,7 +11,8 @@
  * the messages from one thread, in turns to each association, and receives them on another
  * with `epoll`; the sender keeps at most 4096 messages ahead. `stream-many` sends 64 to each
  * association in turn with one `sendmmsg`, all but the last with MSG_MORE, and receives with
- * `recvmmsg`, 64 at most. It allocates nothing in its loops. It prints what compare.rs
+ * `recvmmsg`, 64 at most. The `-library` loops send with `sctp_sendv` and receive with
+ * `sctp_recvv` of lksctp-tools. It allocates nothing in its loops. It prints what compare.rs
  * prints, with 0 allocations. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -80,7 +82,17 @@ static void sndinfo(char *control, struct msghdr *message) {
 
 static char payload[1 << 17];
 
+/* Whether to call lksctp-tools, not the kernel. */
+static int library;
+
 static void send_one(int socket, size_t octets) {
+    if (library) {
+        struct iovec iov = {payload, octets};
+        struct sctp_sndinfo info = {.snd_sid = 1, .snd_ppid = htonl(60)};
+        if (sctp_sendv(socket, &iov, 1, NULL, 0, &info, sizeof info, SCTP_SENDV_SNDINFO, MSG_NOSIGNAL) < 0)
+            fail("sctp_sendv");
+        return;
+    }
     char control[CMSG_SPACE(sizeof(struct sctp_sndinfo))];
     struct iovec iov = {payload, octets};
     struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1};
@@ -96,7 +108,15 @@ static ssize_t receive_one(int socket, char *buffer, size_t room) {
         struct iovec iov = {buffer + got, room - got};
         struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
                                  .msg_controllen = sizeof control};
-        ssize_t read = recvmsg(socket, &message, 0);
+        ssize_t read;
+        if (library) {
+            struct sctp_rcvinfo info;
+            socklen_t from = 0, room_for_info = sizeof info;
+            unsigned type;
+            read = sctp_recvv(socket, &iov, 1, NULL, &from, &info, &room_for_info, &type, &message.msg_flags);
+        } else {
+            read = recvmsg(socket, &message, 0);
+        }
         if (read < 0 && errno == EAGAIN && got == 0) return -1;
         if (read < 0 && errno == EAGAIN) continue;
         if (read <= 0) fail("recvmsg");
@@ -134,7 +154,7 @@ static void pingpong(size_t octets, long messages) {
         send_one(client, octets);
         if (receive_one(server, buffer, sizeof buffer) != (ssize_t)octets) fail("length");
     }
-    report("c", "pingpong", octets, messages, 1, started);
+    report(library ? "lksctp-tools" : "c", "pingpong", octets, messages, 1, started);
 }
 
 /* What the receiver has received, which the sender waits on. */
@@ -259,18 +279,20 @@ static void stream(size_t octets, long messages, int associations, int many) {
         }
     }
     pthread_join(thread, NULL);
-    report("c", many ? "stream-many" : "stream", octets, messages, associations, started);
+    report(library ? "lksctp-tools" : "c", many ? "stream-many" : "stream", octets, messages, associations, started);
 }
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: sctp pingpong|stream|stream-many <octets> <messages> [associations]\n");
+        fprintf(stderr, "usage: sctp pingpong|pingpong-library|stream|stream-library|stream-many <octets> <messages> [associations]\n");
         return 2;
     }
     memset(payload, 0x5a, sizeof payload);
     size_t octets = strtoul(argv[2], NULL, 10);
     long messages = strtol(argv[3], NULL, 10);
     int associations = argc > 4 ? atoi(argv[4]) : 1;
+    library = strstr(argv[1], "-library") != NULL;
+    if (library) *strchr(argv[1], '-') = 0;
     if (!strcmp(argv[1], "pingpong")) pingpong(octets, messages);
     else if (!strcmp(argv[1], "stream")) stream(octets, messages, associations, 0);
     else if (!strcmp(argv[1], "stream-many")) stream(octets, messages, associations, 1);
