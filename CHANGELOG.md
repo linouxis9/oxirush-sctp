@@ -22,6 +22,8 @@
   waited for the peer.
 - `DriverConfig::ceiling` is compared with the time that each message waited. The time was rounded
   up to a power of two first, so 66 ms counted as more than 100 ms.
+- `send` of a driver's `Writer` returns `Closed` when the writer stops meanwhile. It could return
+  `Ok` for a message that was neither sent nor counted in `Overload::failed`.
 - A loop of `send`, `recv`, `recv_many` or `accept` lets the other tasks of its thread run.
 - Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of
   them could wait forever.

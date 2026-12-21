@@ -479,8 +479,7 @@ impl<S> Writer<S> {
             .await
             .map_err(|_| self.closed_error())?;
         permit.forget();
-        self.enqueue(assoc_id, payload, options, permits);
-        Ok(())
+        self.enqueue(assoc_id, payload, options, permits)
     }
 
     fn try_queue(
@@ -502,8 +501,7 @@ impl<S> Writer<S> {
             Err(tokio::sync::TryAcquireError::NoPermits) => return Err(SendError::Full),
             Err(tokio::sync::TryAcquireError::Closed) => return Err(self.closed_error()),
         }
-        self.enqueue(assoc_id, payload, options, permits);
-        Ok(())
+        self.enqueue(assoc_id, payload, options, permits)
     }
 
     /// Returns the state of the queue and its counters.
@@ -580,22 +578,24 @@ impl<S> Writer<S> {
         payload: Vec<u8>,
         options: SendOptions,
         permits: u32,
-    ) {
+    ) -> Result<(), SendError> {
         let shared = &self.shared;
-        shared.octets.fetch_add(permits as usize, Ordering::Relaxed);
-        shared
-            .queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(Queued {
+        {
+            let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            // The task takes the queue for the last time after it has said that it stops
+            self.check_closed()?;
+            shared.octets.fetch_add(permits as usize, Ordering::Relaxed);
+            shared.length.fetch_add(1, Ordering::Release);
+            queue.push_back(Queued {
                 assoc_id,
                 payload,
                 options,
                 since: Instant::now(),
                 permits: permits as usize,
             });
-        shared.length.fetch_add(1, Ordering::Release);
+        }
         shared.queued.notify_one();
+        Ok(())
     }
 
     fn check_closed(&self) -> Result<(), SendError> {
@@ -1204,6 +1204,24 @@ mod tests {
             close_interval(&shared, &mut interval, Instant::now(), false);
             assert_eq!(shared.overloaded.load(Ordering::Acquire), overloaded);
         }
+    }
+
+    /// A writer that has its room when the task stops, and puts its message in the queue after
+    /// the task has emptied it for the last time: the message would stay there, and `send`
+    /// would say that it was queued.
+    #[test]
+    fn a_message_is_not_queued_after_the_task_has_stopped() {
+        let writer = writer(DriverConfig::default());
+        writer.enqueue(0, vec![1], SendOptions::new(), 1).unwrap();
+        *writer.shared.closed.lock().unwrap() =
+            Some((std::io::ErrorKind::ConnectionReset, "reset".into()));
+        let late = writer.enqueue(0, vec![2], SendOptions::new(), 1);
+        let Err(SendError::Closed(error)) = late else {
+            panic!("{late:?}");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(writer.shared.queue.lock().unwrap().len(), 1);
+        assert_eq!(writer.overload().queued, 1);
     }
 
     /// An interval without a sojourn changes neither the window nor the state of a queue that
