@@ -89,7 +89,7 @@ pub(crate) fn initiate_connect(
     if addrs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "no peer addresses",
+            "invalid peer addresses: expected at least 1, found 0",
         ));
     }
     super::check_addresses(fd, addrs)?;
@@ -165,7 +165,10 @@ pub(crate) fn accept_once(fd: BorrowedFd<'_>) -> std::io::Result<(OwnedFd, Socke
         unsafe { OsSocketAddr::copy_from_raw(&address as *const _ as *const libc::sockaddr, len) }
             .into_addr()
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "unsupported peer address")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid peer address: expected IPv4 or IPv6",
+                )
             })?;
     Ok((accepted, address))
 }

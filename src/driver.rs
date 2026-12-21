@@ -187,10 +187,10 @@ pub enum SendError {
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SendError::Overloaded => f.write_str("the queue of the writer is in overload"),
-            SendError::Full => f.write_str("the queue of the writer is full"),
+            SendError::Overloaded => f.write_str("the send queue is overloaded"),
+            SendError::Full => f.write_str("the send queue is full"),
             SendError::Closed(error) => write!(f, "the writer has stopped: {error}"),
-            SendError::Empty => f.write_str("a message has one octet at least"),
+            SendError::Empty => f.write_str("invalid message: expected at least 1 octet, found 0"),
         }
     }
 }
@@ -1409,15 +1409,12 @@ mod tests {
         use std::error::Error;
         assert_eq!(
             SendError::Overloaded.to_string(),
-            "the queue of the writer is in overload"
+            "the send queue is overloaded"
         );
-        assert_eq!(
-            SendError::Full.to_string(),
-            "the queue of the writer is full"
-        );
+        assert_eq!(SendError::Full.to_string(), "the send queue is full");
         assert_eq!(
             SendError::Empty.to_string(),
-            "a message has one octet at least"
+            "invalid message: expected at least 1 octet, found 0"
         );
         let closed = SendError::Closed(std::io::Error::from_raw_os_error(libc::ECONNRESET));
         let reset = std::io::Error::from_raw_os_error(libc::ECONNRESET);

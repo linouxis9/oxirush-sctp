@@ -195,7 +195,12 @@ async fn a_message_to_a_stream_that_the_association_lacks_ends_the_batch_before_
     }
     let error = client.send_many(&messages[2..]).await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    assert!(error.to_string().contains("outbound streams"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("invalid stream: expected 0 to "),
+        "{error}"
+    );
 }
 
 /// A message longer than a slot of the batch comes in parts that the next slots or the next
@@ -575,7 +580,7 @@ async fn the_errors_of_a_batch_come_one_a_call_in_their_order() {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            format!("discarded a message of {octets} octets, longer than 10")
+            format!("message too long: expected at most 10 octets, found {octets}")
         );
     }
 }

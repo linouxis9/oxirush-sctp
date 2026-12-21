@@ -12,6 +12,8 @@
 ### Changed
 
 - The README and the documentation are shorter.
+- The texts of the errors have one form: what was expected, then what was found.
+  Their kinds do not change.
 
 ## 0.2.0 - 2026-11-08
 

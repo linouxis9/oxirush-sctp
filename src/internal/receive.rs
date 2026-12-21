@@ -192,8 +192,8 @@ fn finish(
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "discarded a message of {} octets, longer than {}",
-                message.received, max_message_size
+                "message too long: expected at most {max_message_size} octets, found {}",
+                message.received
             ),
         ));
     }
@@ -332,7 +332,7 @@ fn begin(octets: &[u8], piece: &Piece, max_message_size: usize) -> std::io::Resu
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "discarded a message of {} octets, longer than {max_message_size}",
+                    "message too long: expected at most {max_message_size} octets, found {}",
                     piece.len
                 ),
             ));

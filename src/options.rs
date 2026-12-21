@@ -151,7 +151,7 @@ impl SocketOptions<'_> {
         if linger.is_some_and(|duration| !duration.is_zero()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "positive linger can block the async runtime when the socket is dropped",
+                "invalid linger: expected None or a duration of 0",
             ));
         }
         let value = libc::linger {
@@ -264,7 +264,11 @@ impl SocketOptions<'_> {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "heartbeat interval must fit whole u32 milliseconds",
+                format!(
+                    "invalid heartbeat interval: expected whole milliseconds, at most {}, found {:?}",
+                    u32::MAX,
+                    params.heartbeat_interval
+                ),
             ));
         }
         let mut value = path_params(params.assoc_id, params.address);
@@ -429,7 +433,7 @@ impl SocketOptions<'_> {
         if dscp > 63 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("a DSCP is 0 to 63, and this one is {dscp}"),
+                format!("invalid DSCP: expected 0 to 63, found {dscp}"),
             ));
         }
         // The six high bits of the traffic class of IPv4 and of IPv6. A socket of IPv6 can
@@ -501,7 +505,10 @@ impl SocketOptions<'_> {
         let octets = libc::c_int::try_from(octets).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("a buffer of {octets} octets is more than the system takes"),
+                format!(
+                    "invalid buffer size: expected at most {} octets, found {octets}",
+                    libc::c_int::MAX
+                ),
             )
         })?;
         sys::setsockopt(self.fd(), libc::SOL_SOCKET, name, &octets)

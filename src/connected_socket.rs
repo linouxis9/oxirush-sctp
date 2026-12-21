@@ -78,7 +78,7 @@ impl TryFrom<OwnedFd> for ConnectedSocket {
         if sys::socket_type(fd.as_fd())? != libc::SOCK_STREAM {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "an import requires a SOCK_STREAM SCTP association",
+                "invalid type of socket: expected SOCK_STREAM",
             ));
         }
         let core = SocketCore::import(fd)?;
@@ -394,7 +394,7 @@ impl ConnectedSocket {
             Ok(result) => result.map(|()| unread),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("the peer has not answered the shutdown in {deadline:?}"),
+                format!("the peer did not answer the shutdown within {deadline:?}"),
             )),
         }
     }

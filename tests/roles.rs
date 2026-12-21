@@ -13,9 +13,7 @@ async fn one_to_many_socket_cannot_become_an_accepting_listener() {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
             assert_eq!(
                 error.to_string(),
-                "`listen` is for a one-to-one socket, and this one is one-to-many: \
-                 `Socket::into_endpoint` makes it an endpoint, whose `connect` starts an \
-                 association and which receives those of its peers"
+                "invalid socket for `listen`: expected one-to-one, found one-to-many"
             );
         }
     }
@@ -32,11 +30,9 @@ async fn one_to_many_socket_cannot_become_a_single_association() {
         Ok(_) => panic!("a one-to-many socket became a single association"),
         Err(error) => {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-            assert!(
-                error.to_string().starts_with(
-                    "`connect` is for a one-to-one socket, and this one is one-to-many: "
-                ),
-                "{error}"
+            assert_eq!(
+                error.to_string(),
+                "invalid socket for `connect`: expected one-to-one, found one-to-many"
             );
         }
     }
@@ -49,8 +45,7 @@ async fn one_to_one_socket_cannot_become_a_multi_association_endpoint() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
         error.to_string(),
-        "`into_endpoint` is for a one-to-many socket, and this one is one-to-one: \
-         `Socket::listen` accepts associations on it, and `Socket::connect` starts one"
+        "invalid socket for `into_endpoint`: expected one-to-many, found one-to-one"
     );
 }
 
@@ -63,10 +58,7 @@ async fn peeling_off_an_association_that_the_endpoint_has_not_says_so() {
     let endpoint = socket.into_endpoint(4).unwrap();
     let error = endpoint.peeloff(77).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    assert_eq!(
-        error.to_string(),
-        "the endpoint has no association 77 to peel off"
-    );
+    assert_eq!(error.to_string(), "unknown association 77");
 }
 
 #[tokio::test]

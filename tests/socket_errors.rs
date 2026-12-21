@@ -186,9 +186,7 @@ async fn a_message_longer_than_the_send_buffer_says_which_buffer() {
     assert_eq!(
         error.to_string(),
         format!(
-            "a message of {} octets does not fit in the send buffer of {buffer} octets \
-             (SO_SNDBUF): `options().set_send_buffer_size` makes it larger, up to \
-             `net.core.wmem_max`",
+            "message too long: expected at most {buffer} octets (SO_SNDBUF), found {}",
             4 * buffer
         )
     );

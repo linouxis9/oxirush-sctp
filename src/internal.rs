@@ -90,7 +90,7 @@ fn check_not_empty(messages: &[impl Outgoing]) -> std::io::Result<()> {
     if messages.iter().any(|message| message.parts().1.is_empty()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "a message has one octet at least: SCTP has no empty message",
+            "invalid message: expected at least 1 octet, found 0",
         ));
     }
     Ok(())
@@ -192,7 +192,7 @@ impl SocketCore {
         Ok(core)
     }
 
-    // That `call` is for a socket of `style`, and what to call on a socket of the other.
+    // An error for a `call` that is not for this kind of socket.
     pub(crate) fn require_style(
         &self,
         style: SocketToAssociation,
@@ -201,17 +201,10 @@ impl SocketCore {
         if self.style == style {
             return Ok(());
         }
-        let instead = match style {
-            SocketToAssociation::OneToOne => {
-                "`Socket::into_endpoint` makes it an endpoint, whose `connect` starts an \
-                 association and which receives those of its peers"
-            }
-            _ => "`Socket::listen` accepts associations on it, and `Socket::connect` starts one",
-        };
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "`{call}` is for a {} socket, and this one is {}: {instead}",
+                "invalid socket for `{call}`: expected {}, found {}",
                 style_name(style),
                 style_name(self.style)
             ),
@@ -309,7 +302,7 @@ impl SocketCore {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "cannot peel off an association during partial record delivery",
+                format!("association {assoc_id} has a message that is received in part"),
             ));
         }
         let peeled = sys::sctp_peeloff_internal(self.as_fd(), assoc_id).map_err(|error| {
@@ -317,7 +310,7 @@ impl SocketCore {
             if error.raw_os_error() == Some(libc::EINVAL) {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    format!("the endpoint has no association {assoc_id} to peel off"),
+                    format!("unknown association {assoc_id}"),
                 )
             } else {
                 error
@@ -959,23 +952,19 @@ impl SocketCore {
 }
 
 impl SocketCore {
-    // The `EMSGSIZE` of a message longer than the send buffer, said in words.
+    // The text for `EMSGSIZE`: a message longer than the send buffer.
     fn too_long(&self, octets: usize) -> std::io::Error {
         let buffer = crate::SocketOptions { core: self }
             .send_buffer_size()
-            .map(|size| format!(" of {size} octets"))
+            .map(|size| format!("expected at most {size} octets (SO_SNDBUF), "))
             .unwrap_or_default();
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!(
-                "a message of {octets} octets does not fit in the send buffer{buffer} \
-                 (SO_SNDBUF): `options().set_send_buffer_size` makes it larger, up to \
-                 `net.core.wmem_max`"
-            ),
+            format!("message too long: {buffer}found {octets}"),
         )
     }
 
-    // The `EINVAL` of a send on a stream that the association does not have, said in words.
+    // The text for `EINVAL`: a send on a stream that the association does not have.
     fn stream_out_of_range(
         &self,
         error: &std::io::Error,
@@ -991,8 +980,8 @@ impl SocketCore {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "stream {stream} is not one of the {} outbound streams of the association",
-                    status.outstreams
+                    "invalid stream: expected 0 to {}, found {stream}",
+                    status.outstreams.saturating_sub(1)
                 ),
             )
         })

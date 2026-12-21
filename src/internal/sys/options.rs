@@ -60,8 +60,12 @@ pub(crate) fn sctp_subscribe_events_internal(
     on: bool,
 ) -> std::io::Result<()> {
     for event in events {
-        sctp_subscribe_event_internal(fd, *event, on)
-            .map_err(|error| std::io::Error::new(error.kind(), format!("{event:?}: {error}")))?;
+        sctp_subscribe_event_internal(fd, *event, on).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("the kernel refused the event {event:?}: {error}"),
+            )
+        })?;
     }
     Ok(())
 }
@@ -123,7 +127,7 @@ pub(crate) unsafe fn getsockopt<T>(
     } else if len as usize != size {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("`getsockopt` returned {len} bytes instead of {size}"),
+            format!("invalid result of `getsockopt`: expected {size} octets, found {len}"),
         ))
     } else {
         Ok(value)
@@ -157,6 +161,9 @@ mod tests {
         let error = sctp_subscribe_events_internal(socket.as_fd(), &events, true).unwrap_err();
         let refused = std::io::Error::from_raw_os_error(libc::ENOPROTOOPT);
         assert_eq!(error.kind(), refused.kind());
-        assert_eq!(error.to_string(), format!("Shutdown: {refused}"));
+        assert_eq!(
+            error.to_string(),
+            format!("the kernel refused the event Shutdown: {refused}")
+        );
     }
 }

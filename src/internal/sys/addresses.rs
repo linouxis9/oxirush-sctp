@@ -169,23 +169,22 @@ pub(crate) fn unpacked(returned: &[u8]) -> std::io::Result<Vec<SocketAddr>> {
     Ok(peeraddrs)
 }
 
-// What Linux refuses of the addresses of one call with a bare `EINVAL`, said in words: an
-// address of IPv6 on a socket of IPv4, and ports that differ.
+// Checks what Linux refuses with `EINVAL`, for a clear error: an IPv6 address on an IPv4
+// socket, and ports that differ.
 pub(crate) fn check_addresses(fd: BorrowedFd<'_>, addrs: &[SocketAddr]) -> std::io::Result<()> {
     let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
     if let Some(address) = addrs.iter().find(|address| address.is_ipv6())
         && super::socket_domain(fd)? == libc::AF_INET
     {
         return Err(invalid(format!(
-            "{address} is an IPv6 address and the socket is one of IPv4: `Socket::new_v6` \
-             makes a socket for both"
+            "invalid address for an IPv4 socket: expected an IPv4 address, found {address}"
         )));
     }
     if let Some(first) = addrs.first()
         && let Some(other) = addrs.iter().find(|other| other.port() != first.port())
     {
         return Err(invalid(format!(
-            "the addresses of one call share a port, and {first} and {other} do not"
+            "invalid addresses: expected one port for all, found {first} and {other}"
         )));
     }
     Ok(())
