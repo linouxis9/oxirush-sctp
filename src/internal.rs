@@ -683,9 +683,9 @@ impl SocketCore {
     // Nothing else sends them, not even the acknowledgement of all that went before. So a
     // message goes with the flag only when the kernel is sure to take the next, which goes
     // to the same association: the send buffer has room for both, as `SO_MEMINFO` counts it,
-    // and the next goes to a stream that the association has. The last message that a batch sends then has no flag, and nothing
-    // that it took is held back after it, unless the system runs out of memory for SCTP in
-    // the middle of it.
+    // and the next goes to a stream that the association has. The last message that a batch
+    // sends then has no flag. Nothing that it took is held back after it, unless the system
+    // runs out of memory for SCTP in the middle of it.
     fn send_batch_once(
         &self,
         fd: BorrowedFd<'_>,
