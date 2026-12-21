@@ -701,43 +701,71 @@ async fn an_association_that_ended_before_connect_returned_has_its_messages() {
     }
 }
 
-/// A descriptor whose association was shut down before the import, without a subscription to
-/// tell it: `recv` returns the end all the same.
+/// A descriptor whose association ended before the import, without a subscription to tell it:
+/// `recv` returns the end all the same, each time.
 #[tokio::test]
 async fn an_imported_socket_whose_association_has_ended_says_so() {
-    let (client, peer) = pair().await;
-    // As a socket that the crate did not make: the kernel has the subscription of the
-    // association while it has one, and that of the socket after it
-    let unsubscribe = || {
-        // `struct sctp_event`: the association, the event and whether it is on
-        let mut off = [0_u8; 8];
-        off[4..6].copy_from_slice(&(Event::Association as u16).to_ne_bytes());
-        // Safety: `off` outlives the call, which only reads it.
-        let result = unsafe {
-            libc::setsockopt(
-                client.as_raw_fd(),
-                libc::IPPROTO_SCTP,
-                127,
-                off.as_ptr().cast(),
-                off.len() as libc::socklen_t,
-            )
+    for aborted in [false, true] {
+        let (client, peer) = pair().await;
+        // As a socket that the crate did not make: the kernel has the subscription of the
+        // association while it has one, and that of the socket after it
+        let unsubscribe = || {
+            // `struct sctp_event`: the association, the event and whether it is on
+            let mut off = [0_u8; 8];
+            off[4..6].copy_from_slice(&(Event::Association as u16).to_ne_bytes());
+            // Safety: `off` outlives the call, which only reads it.
+            let result = unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::IPPROTO_SCTP,
+                    127,
+                    off.as_ptr().cast(),
+                    off.len() as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
         };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-    };
-    unsubscribe();
-    client.shutdown(Shutdown::Write).unwrap();
-    assert!(is_end(&recv(&peer).await));
+        unsubscribe();
+        if aborted {
+            abort(peer);
+        } else {
+            client.shutdown(Shutdown::Write).unwrap();
+            assert!(is_end(&recv(&peer).await));
+        }
+        while client.status().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        unsubscribe();
+        let descriptor = client.as_fd().try_clone_to_owned().unwrap();
+        drop(client);
+        let imported = ConnectedSocket::try_from(descriptor).unwrap();
+        let end = aborted.then_some(libc::ECONNRESET);
+        for kind in 0..3 {
+            assert_eq!(recv_all(kind, &imported).await, (Vec::new(), end));
+        }
+        let error = send(&imported).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(end.unwrap_or(libc::EPIPE)));
+    }
+}
+
+/// `recv` has returned the end of a peer that shut down. An abort of that peer, which has not
+/// received everything, does not change what the calls return.
+#[tokio::test]
+async fn an_abort_after_the_end_does_not_change_it() {
+    let (client, peer) = pair_with_buffers(Some(8192)).await;
+    fill(&client).await;
+    peer.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(recv_all(0, &client).await, (Vec::new(), None));
+    assert!(client.status().is_ok(), "the peer has everything");
+    abort(peer);
     while client.status().is_ok() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    unsubscribe();
-    let descriptor = client.as_fd().try_clone_to_owned().unwrap();
-    drop(client);
-    let imported = ConnectedSocket::try_from(descriptor).unwrap();
-    let received = recv(&imported).await;
-    assert!(is_end(&received), "{received:?}");
-    let error = send(&imported).await.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    for kind in 0..3 {
+        assert_eq!(recv_all(kind, &client).await, (Vec::new(), None));
+        let error = send_by(kind, &client).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
+    }
 }
 
 /// A connection that the peer refuses is the error of `connect`, which has consumed the
@@ -1036,15 +1064,25 @@ async fn closing_or_aborting_an_association_that_the_peer_aborted() {
 /// the peer had sent, then the end.
 #[tokio::test]
 async fn after_the_end_a_message_over_the_limit_is_reported() {
-    let (client, peer) = pair().await;
-    peer.options().set_max_message_size(10);
-    client.send(&[0x5a; 20], SendOptions::new()).await.unwrap();
-    drop(client);
-    // The shutdown completes, whatever the peer has not read
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let error = send(&peer).await.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
-    let error = recv(&peer).await.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
-    assert!(is_end(&recv(&peer).await));
+    for aborted in [false, true] {
+        let (client, peer) = pair().await;
+        peer.options().set_max_message_size(10);
+        client.send(&[0x5a; 20], SendOptions::new()).await.unwrap();
+        arrived(&client).await;
+        if aborted {
+            abort(client);
+        } else {
+            drop(client);
+        }
+        // The shutdown completes, whatever the peer has not read
+        while peer.status().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let end = aborted.then_some(libc::ECONNRESET);
+        let error = send(&peer).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(end.unwrap_or(libc::EPIPE)));
+        let error = recv(&peer).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(recv_all(0, &peer).await, (Vec::new(), end));
+    }
 }
