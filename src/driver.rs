@@ -827,14 +827,19 @@ struct Interval {
     min: Option<Duration>,
     counts: [u64; BUCKETS],
     total: u64,
-    /// Intervals in a row whose 99th percentile was above the ceiling.
+    ceiling: Duration,
+    /// Sojourns above the ceiling.
+    late: u64,
+    /// Intervals in a row with more than 1 % of late sojourns.
     above_ceiling: u32,
 }
 
 impl Interval {
-    fn new(start: Instant) -> Self {
+    fn new(start: Instant, ceiling: Duration) -> Self {
         Self {
             start,
+            ceiling,
+            late: 0,
             min: None,
             counts: [0; BUCKETS],
             total: 0,
@@ -848,6 +853,7 @@ impl Interval {
         let bucket = (u128::BITS - micros.leading_zeros()) as usize;
         self.counts[bucket.min(BUCKETS - 1)] += 1;
         self.total += 1;
+        self.late += u64::from(sojourn > self.ceiling);
     }
 
     // The upper end of the bucket of percentile `percent`.
@@ -930,7 +936,7 @@ impl Pending {
 async fn write<S: Batched>(socket: Arc<S>, shared: Arc<Shared>) {
     let config = shared.config;
     let mut pending = Pending::default();
-    let mut interval = Interval::new(Instant::now());
+    let mut interval = Interval::new(Instant::now(), config.ceiling);
     let mut batch: Vec<(Key, Queued)> = Vec::with_capacity(config.batch);
     loop {
         // What is queued now: a batch never waits to fill.
@@ -1042,8 +1048,8 @@ async fn write<S: Batched>(socket: Arc<S>, shared: Arc<Shared>) {
     }
 }
 
-// The end of an interval: its shortest sojourn says whether the queue stands, and its 99th
-// percentile counts toward the slower trigger. An empty queue stands no more.
+// The end of an interval: its shortest sojourn says whether the queue stands, and its late
+// ones count toward the slower trigger. An empty queue stands no more.
 fn close_interval(shared: &Shared, interval: &mut Interval, now: Instant, empty: bool) {
     let config = &shared.config;
     if interval.total > 0 {
@@ -1053,7 +1059,7 @@ fn close_interval(shared: &Shared, interval: &mut Interval, now: Instant, empty:
             p99: interval.percentile(99),
         };
         *shared.window.lock().unwrap_or_else(PoisonError::into_inner) = window;
-        let above_ceiling = if window.p99 > config.ceiling {
+        let above_ceiling = if interval.late * 100 > interval.total {
             interval.above_ceiling + 1
         } else {
             0
@@ -1061,9 +1067,8 @@ fn close_interval(shared: &Shared, interval: &mut Interval, now: Instant, empty:
         let overloaded = !empty
             && (window.min > config.target || above_ceiling >= config.ceiling_intervals.max(1));
         set_overload(shared, overloaded);
-        let carried = above_ceiling;
-        *interval = Interval::new(now);
-        interval.above_ceiling = carried;
+        *interval = Interval::new(now, config.ceiling);
+        interval.above_ceiling = above_ceiling;
     } else if empty {
         set_overload(shared, false);
         interval.start = now;
@@ -1080,6 +1085,8 @@ fn set_overload(shared: &Shared, overloaded: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CEILING: Duration = Duration::from_millis(100);
 
     fn writer(config: DriverConfig) -> Writer<ConnectedSocket> {
         Writer {
@@ -1106,7 +1113,7 @@ mod tests {
     /// that hold them, from a sojourn under a microsecond to one past the last power.
     #[test]
     fn an_interval_has_the_percentiles_of_its_sojourns() {
-        let mut interval = Interval::new(Instant::now());
+        let mut interval = Interval::new(Instant::now(), CEILING);
         for _ in 0..98 {
             interval.record(micros(3));
         }
@@ -1117,7 +1124,7 @@ mod tests {
         assert_eq!(interval.percentile(50), micros(4));
         assert_eq!(interval.percentile(99), micros(1024));
 
-        let mut interval = Interval::new(Instant::now());
+        let mut interval = Interval::new(Instant::now(), CEILING);
         interval.record(Duration::from_nanos(10));
         assert_eq!(interval.percentile(99), micros(2));
         interval.record(Duration::from_secs(1 << 40));
@@ -1136,7 +1143,7 @@ mod tests {
             (Duration::from_millis(6), false, true),
             (Duration::from_millis(6), true, false),
         ] {
-            let mut interval = Interval::new(Instant::now());
+            let mut interval = Interval::new(Instant::now(), CEILING);
             interval.record(min);
             interval.record(min * 2);
             close_interval(&shared, &mut interval, Instant::now(), empty);
@@ -1147,38 +1154,56 @@ mod tests {
         }
     }
 
-    /// The slower trigger: the 99th percentile above the ceiling, and not at it, for
-    /// `ceiling_intervals` intervals in a row.
+    /// The slower trigger: messages above the ceiling, and not at it, for `ceiling_intervals`
+    /// intervals in a row.
     #[test]
     fn the_99th_percentile_above_the_ceiling_for_intervals_in_a_row_is_an_overload() {
         let shared = Shared::new(DriverConfig {
             target: Duration::from_secs(1),
-            ceiling: micros(131_072),
+            ceiling: CEILING,
             ceiling_intervals: 3,
             ..Default::default()
         });
-        let mut interval = Interval::new(Instant::now());
+        let mut interval = Interval::new(Instant::now(), CEILING);
         let mut close = |sojourn| {
             interval.record(micros(sojourn));
             close_interval(&shared, &mut interval, Instant::now(), false);
             shared.overloaded.load(Ordering::Acquire)
         };
-        // 100 000 µs is in the power of two of 131 072 µs, at the ceiling
         for _ in 0..5 {
             assert!(!close(100_000));
         }
-        // 200 000 µs is in that of 262 144 µs, above it
         assert_eq!(
             [
-                close(200_000),
-                close(200_000),
-                close(200_000),
-                close(200_000)
+                close(100_001),
+                close(100_001),
+                close(100_001),
+                close(100_001)
             ],
             [false, false, true, true]
         );
-        // An interval under it counts again from none
-        assert_eq!([close(10), close(200_000)], [false, false]);
+        // An interval at it counts again from none
+        assert_eq!([close(100_000), close(100_001)], [false, false]);
+    }
+
+    /// More than one message in a hundred is above the ceiling, and not one.
+    #[test]
+    fn one_message_in_a_hundred_above_the_ceiling_is_no_overload() {
+        for (late, overloaded) in [(1, false), (2, true)] {
+            let shared = Shared::new(DriverConfig {
+                ceiling_intervals: 1,
+                ..Default::default()
+            });
+            let mut interval = Interval::new(Instant::now(), CEILING);
+            for index in 0..100 {
+                let sojourn = if index < late { 100_001 } else { 70_000 };
+                interval.record(micros(sojourn));
+                // One at the target of the shortest sojourn
+                interval.min = Some(Duration::ZERO);
+            }
+            close_interval(&shared, &mut interval, Instant::now(), false);
+            assert_eq!(shared.overloaded.load(Ordering::Acquire), overloaded);
+        }
     }
 
     /// An interval without a sojourn changes neither the window nor the state of a queue that
@@ -1187,7 +1212,7 @@ mod tests {
     fn an_interval_without_sojourns_leaves_the_window() {
         let shared = Shared::new(DriverConfig::default());
         shared.overloaded.store(true, Ordering::Release);
-        let mut interval = Interval::new(Instant::now());
+        let mut interval = Interval::new(Instant::now(), CEILING);
         close_interval(&shared, &mut interval, Instant::now(), false);
         assert!(shared.overloaded.load(Ordering::Acquire));
         let window = *shared.window.lock().unwrap();

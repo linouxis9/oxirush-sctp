@@ -20,6 +20,8 @@
   could wait for ever.
 - `send` returns `BrokenPipe` at once while the association shuts down. With a full send buffer it
   waited for the peer.
+- `DriverConfig::ceiling` is compared with the time that each message waited. The time was rounded
+  up to a power of two first, so 66 ms counted as more than 100 ms.
 - A loop of `send`, `recv`, `recv_many` or `accept` lets the other tasks of its thread run.
 - Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of
   them could wait forever.
