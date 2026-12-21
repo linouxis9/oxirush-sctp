@@ -235,23 +235,29 @@ impl SocketCore {
                 .fd
                 .ready(Interest::READABLE | Interest::WRITABLE)
                 .await?;
-            let error = sys::socket_error(self.as_fd())?;
-            if error != 0 {
-                return Err(std::io::Error::from_raw_os_error(error));
+            // The error after the status: Linux sets it before it deletes the association
+            let status = sys::sctp_get_status_internal(self.as_fd(), assoc_id);
+            match sys::socket_error(self.as_fd())? {
+                0 => {}
+                // The peer aborted an association that had come up, and may have sent messages
+                // before that: `recv` returns them, and then this error
+                error @ libc::ECONNRESET => self.set_end(End::Error(error)),
+                error => return Err(std::io::Error::from_raw_os_error(error)),
             }
-            let status =
-                sys::sctp_get_status_internal(self.as_fd(), assoc_id).map_err(|error| {
-                    if error.raw_os_error() == Some(libc::EINVAL) {
-                        std::io::Error::from_raw_os_error(libc::ECONNREFUSED)
-                    } else {
-                        error
-                    }
-                })?;
-            if status.state == ConnState::Established {
-                self.came_up();
-                return Ok(self);
+            match status.map(|status| status.state) {
+                Ok(
+                    ConnState::Empty
+                    | ConnState::Closed
+                    | ConnState::CookieWait
+                    | ConnState::CookieEchoed,
+                ) => guard.clear_ready(),
+                Err(error) if error.raw_os_error() != Some(libc::EINVAL) => return Err(error),
+                // It is up, or it is gone without an error: it was up, and was shut down
+                Ok(_) | Err(_) => {
+                    self.came_up();
+                    return Ok(self);
+                }
             }
-            guard.clear_ready();
         }
     }
 

@@ -10,6 +10,8 @@
   the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
 - `recv_many` and the `Reader` of a driver return the messages that came before an abort. They
   returned the error first, and a loop that ended there lost the messages.
+- `connect` succeeds if the peer ends the association at once, and `recv` returns what the peer sent
+  before. `connect` failed with `ConnectionRefused` or `ConnectionReset`, and the messages were lost.
 - `close` returns when the peer has received everything. If the peer had shut down first, `close`
   returned at once, and the last messages could be lost.
 - `close` goes on after an unread message that is too long. It failed with `InvalidData`.

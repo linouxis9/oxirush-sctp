@@ -668,6 +668,38 @@ async fn every_waiting_receiver_learns_of_the_end() {
     }
 }
 
+/// The peer accepts, sends a message and ends the association before the task that connects
+/// runs again: `connect` succeeds, and `recv` returns the message and then the end.
+#[tokio::test]
+async fn an_association_that_ended_before_connect_returned_has_its_messages() {
+    for aborted in [false, true] {
+        let socket = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let client = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        let mut connect = std::pin::pin!(client.connect(listener.local_addr().unwrap()));
+        std::future::poll_fn(|cx| {
+            assert!(connect.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let (peer, _) = listener.accept().await.unwrap();
+        peer.send(b"bye", SendOptions::new()).await.unwrap();
+        arrived(&peer).await;
+        if aborted {
+            abort(peer);
+        } else {
+            peer.close(WAIT).await.unwrap();
+        }
+        let client = connect.await.unwrap();
+        let end = aborted.then_some(libc::ECONNRESET);
+        let received = recv_all(0, &client).await;
+        assert_eq!(received, (vec![b"bye".to_vec()], end));
+        let error = send(&client).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(end.unwrap_or(libc::EPIPE)));
+    }
+}
+
 /// A connection that the peer refuses is the error of `connect`, which has consumed the
 /// socket: nothing is left to call.
 #[tokio::test]
