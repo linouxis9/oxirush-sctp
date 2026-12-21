@@ -9,10 +9,9 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use tokio::io::Interest;
-use tokio::io::unix::AsyncFdReadyGuard;
 
 mod ends;
 #[cfg(fuzzing)]
@@ -22,7 +21,7 @@ mod notifications;
 mod receive;
 pub(crate) mod sys;
 use ends::{End, Ends};
-use io::Io;
+use io::{Io, PolledWait};
 use receive::{DEFAULT_MAX_MESSAGE_SIZE, PartialMessage};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -37,12 +36,28 @@ fn unless_it_blocks<R>(result: std::io::Result<R>) -> Option<std::io::Result<R>>
     }
 }
 
+// What `recv` returns.
+type Received = std::io::Result<Option<NotificationOrData>>;
+
+#[derive(Debug, Default)]
+struct Receiving {
+    // The message that the socket has in parts, if any: it has one at most.
+    partial: Option<PartialMessage>,
+    // What was read and not returned yet, which the next calls return first, one each: the
+    // errors of messages that a batch of reads discarded after others that it delivered, and
+    // what a send read to learn how the association had ended.
+    pending: std::collections::VecDeque<Received>,
+}
+
 #[derive(Debug)]
 pub(crate) struct SocketCore {
-    io: Io,
+    io: Arc<Io>,
     style: SocketToAssociation,
-    // The message that the socket has in parts, if any: it has one at most.
-    partial: Mutex<Option<PartialMessage>>,
+    // Held by every read while it calls the kernel, and until it has recorded what the kernel
+    // told of the end of the association. A call that takes `sending` too takes it after.
+    receiving: Mutex<Receiving>,
+    // Whether `Receiving::pending` has something.
+    has_pending: AtomicBool,
     max_message_size: AtomicUsize,
     // How `recv` and `send` of a one-to-one socket have ended. Linux reports the end of an
     // association once, to the call that happens to be there, or not at all: each call records
@@ -55,13 +70,11 @@ pub(crate) struct SocketCore {
     // The association came up while its changes were the crate's alone: the notification of
     // that, which comes first, is not passed on to a caller who subscribes to them later.
     quiet_comm_up: AtomicBool,
-    // The errors of messages that a batch of reads discarded after others that it delivered,
-    // which the next calls return first, one each.
-    pending: Mutex<std::collections::VecDeque<std::io::Error>>,
-    has_pending: AtomicBool,
     // Held by every send while it calls the kernel: a batch of sends counts on the room
-    // that it found in the send buffer, which no send of another task takes meanwhile.
+    // that it found in the send buffer, which no send of another task takes meanwhile. A send
+    // that the kernel tells of the end records it before it lets go.
     sending: Mutex<()>,
+    polled_wait: PolledWait,
 }
 
 std::thread_local! {
@@ -70,8 +83,7 @@ std::thread_local! {
     // Whether each message of a batch of sends goes with `MSG_MORE`.
     static FLAGS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
     // What the reads of a batch gave, kept for the vector's room.
-    static RESULTS: std::cell::Cell<Vec<std::io::Result<Option<NotificationOrData>>>> =
-        const { std::cell::Cell::new(Vec::new()) };
+    static RESULTS: std::cell::Cell<Vec<Received>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 // What the kernel counts in the send buffer for a message of `octets`, at most: its buffer
@@ -108,16 +120,6 @@ fn check_not_empty(messages: &[impl Outgoing]) -> std::io::Result<()> {
         ));
     }
     Ok(())
-}
-
-// What one batch of reads gave.
-enum Batch {
-    // Parts of messages, none whole yet.
-    Parts,
-    // This many messages and notifications, appended.
-    Delivered(usize),
-    // The end of the association of a one-to-one socket that was shut down.
-    End,
 }
 
 fn style_name(style: SocketToAssociation) -> &'static str {
@@ -169,16 +171,16 @@ impl SocketCore {
 
     fn register(fd: OwnedFd, style: SocketToAssociation) -> std::io::Result<Self> {
         Ok(Self {
-            io: Io::new(fd)?,
+            io: Arc::new(Io::new(fd)?),
             style,
-            partial: Mutex::new(None),
+            receiving: Mutex::new(Receiving::default()),
+            has_pending: AtomicBool::new(false),
             max_message_size: AtomicUsize::new(DEFAULT_MAX_MESSAGE_SIZE),
             ends: Ends::default(),
             quiet_changes: AtomicBool::new(false),
             quiet_comm_up: AtomicBool::new(false),
-            pending: Mutex::new(std::collections::VecDeque::new()),
-            has_pending: AtomicBool::new(false),
             sending: Mutex::new(()),
+            polled_wait: PolledWait::default(),
         })
     }
 
@@ -300,8 +302,9 @@ impl SocketCore {
 
     pub(crate) fn peeloff(&self, assoc_id: AssociationId) -> std::io::Result<Self> {
         self.require_style(SocketToAssociation::OneToMany, "peeloff")?;
-        let partial = lock(&self.partial);
-        if partial
+        let receiving = lock(&self.receiving);
+        if receiving
+            .partial
             .as_ref()
             .is_some_and(|message| message.belongs_to(assoc_id))
         {
@@ -330,86 +333,42 @@ impl SocketCore {
 
     // The next message or notification. `None` is the end of an association that was shut
     // down, which a one-to-one socket alone has.
-    pub(crate) async fn recv(&self) -> std::io::Result<Option<NotificationOrData>> {
-        if let Some(error) = self.take_pending() {
-            return Err(error);
+    pub(crate) async fn recv(&self) -> Received {
+        if let Some(received) = self.without_the_kernel(|| self.try_recv()) {
+            return received;
         }
-        loop {
-            if let Some(end) = self.ends.recv() {
-                return self.after_the_end(end);
-            }
-            let mut guard = self
-                .io
-                .fd
-                .ready(Interest::READABLE | Interest::ERROR)
-                .await?;
-            // Another task may have seen the end while this one waited.
-            if let Some(end) = self.ends.recv() {
-                return self.after_the_end(end);
-            }
-            let received = guard.try_io(|inner| self.receive_once(inner.as_fd()));
-            if let Ok(result) = received
-                && let Some(result) = self.note_received(result)
-            {
-                return result;
-            }
-        }
+        let interest = Interest::READABLE | Interest::ERROR;
+        self.io.fd.async_io(interest, |_| self.try_recv()).await
     }
 
     // `recv` as a poll: it waits for the socket to be readable, which the end of an
     // association of a one-to-one socket makes it, through its association changes.
-    pub(crate) fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<Option<NotificationOrData>>> {
-        if let Some(error) = self.take_pending() {
-            return Poll::Ready(Err(error));
+    pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Received> {
+        if let Some(received) = self.without_the_kernel(|| self.try_recv()) {
+            return Poll::Ready(received);
         }
-        loop {
-            if let Some(end) = self.ends.recv() {
-                return Poll::Ready(self.after_the_end(end));
-            }
-            let mut guard = ready!(self.io.fd.poll_read_ready(cx))?;
-            if let Some(end) = self.ends.recv() {
-                return Poll::Ready(self.after_the_end(end));
-            }
-            let received = guard.try_io(|inner| self.receive_once(inner.as_fd()));
-            if let Ok(result) = received
-                && let Some(result) = self.note_received(result)
-            {
-                return Poll::Ready(result);
-            }
-        }
-    }
-
-    fn receive_once(&self, fd: BorrowedFd<'_>) -> std::io::Result<Option<NotificationOrData>> {
-        let mut partial = lock(&self.partial);
-        receive::receive_message(&mut partial, self.max_message_size(), |buffer| {
-            sys::sctp_recvmsg_once(fd, buffer)
-        })
-    }
-
-    // The next error that a batch of reads left for a later call.
-    fn take_pending(&self) -> Option<std::io::Error> {
-        if !self.has_pending.load(Ordering::Acquire) {
-            return None;
-        }
-        let mut pending = lock(&self.pending);
-        let error = pending.pop_front();
-        self.has_pending
-            .store(!pending.is_empty(), Ordering::Release);
-        error
-    }
-
-    fn leave_pending(&self, error: std::io::Error) {
-        let mut pending = lock(&self.pending);
-        pending.push_back(error);
-        self.has_pending.store(true, Ordering::Release);
+        self.poll_recv_with(cx, || self.try_recv())
     }
 
     // Up to `limit` messages and notifications, appended to `out`, waiting for the first:
     // those that one batch of reads makes whole. 0 is the end of the association of a
     // one-to-one socket that was shut down, as `None` is for `recv`.
+    pub(crate) async fn recv_many(
+        &self,
+        out: &mut Vec<NotificationOrData>,
+        limit: usize,
+    ) -> std::io::Result<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        if let Some(received) = self.without_the_kernel(|| self.try_recv_many(out, limit)) {
+            return received;
+        }
+        let interest = Interest::READABLE | Interest::ERROR;
+        let received = |_: &_| self.try_recv_many(out, limit);
+        self.io.fd.async_io(interest, received).await
+    }
+
     pub(crate) fn poll_recv_many(
         &self,
         cx: &mut Context<'_>,
@@ -419,147 +378,150 @@ impl SocketCore {
         if limit == 0 {
             return Poll::Ready(Ok(0));
         }
-        if let Some(error) = self.take_pending() {
-            return Poll::Ready(Err(error));
+        if let Some(received) = self.without_the_kernel(|| self.try_recv_many(out, limit)) {
+            return Poll::Ready(received);
         }
-        loop {
-            if let Some(end) = self.ends.recv() {
-                return Poll::Ready(self.after_the_end_many(end, out));
-            }
-            let mut guard = ready!(self.io.fd.poll_read_ready(cx))?;
-            if let Some(result) = self.try_recv_many(&mut guard, out, limit) {
-                return Poll::Ready(result);
-            }
-        }
+        self.poll_recv_with(cx, || self.try_recv_many(out, limit))
     }
 
-    pub(crate) async fn recv_many(
+    // What a read gives whether or not the kernel says that the socket is readable: what was
+    // read before, and the end once it is known.
+    fn without_the_kernel<R>(
         &self,
-        out: &mut Vec<NotificationOrData>,
-        limit: usize,
-    ) -> std::io::Result<usize> {
-        if limit == 0 {
-            return Ok(0);
-        }
-        if let Some(error) = self.take_pending() {
-            return Err(error);
-        }
-        loop {
-            if let Some(end) = self.ends.recv() {
-                return self.after_the_end_many(end, out);
-            }
-            let mut guard = self
-                .io
-                .fd
-                .ready(Interest::READABLE | Interest::ERROR)
-                .await?;
-            if let Some(result) = self.try_recv_many(&mut guard, out, limit) {
-                return result;
-            }
-        }
-    }
-
-    // One batch of reads once the socket is readable. `None` when there is nothing to return
-    // yet, or another task has seen the end.
-    fn try_recv_many(
-        &self,
-        guard: &mut AsyncFdReadyGuard<'_, OwnedFd>,
-        out: &mut Vec<NotificationOrData>,
-        limit: usize,
-    ) -> Option<std::io::Result<usize>> {
-        if self.ends.recv().is_some() {
+        read: impl FnOnce() -> std::io::Result<R>,
+    ) -> Option<std::io::Result<R>> {
+        if !self.has_pending.load(Ordering::Acquire) && self.ends.recv().is_none() {
             return None;
         }
-        match guard.try_io(|inner| self.receive_batch_once(inner.as_fd(), out, limit)) {
-            Ok(Ok(Batch::Parts)) | Err(_) => None,
-            Ok(Ok(Batch::Delivered(count))) => Some(Ok(count)),
-            Ok(Ok(Batch::End)) => Some(Ok(0)),
-            Ok(Err(error)) => self
-                .note_received(Err(error))
-                .map(|result| result.map(|_| 0)),
+        unless_it_blocks(read())
+    }
+
+    fn poll_recv_with<R>(
+        &self,
+        cx: &mut Context<'_>,
+        mut read: impl FnMut() -> std::io::Result<R>,
+    ) -> Poll<std::io::Result<R>> {
+        loop {
+            let mut guard = ready!(self.io.fd.poll_read_ready(cx))?;
+            if let Ok(received) = guard.try_io(|_| read()) {
+                return Poll::Ready(received);
+            }
         }
     }
 
-    // `after_the_end` for a batch, which has one item at most.
-    fn after_the_end_many(
-        &self,
-        end: std::io::Result<()>,
-        out: &mut Vec<NotificationOrData>,
-    ) -> std::io::Result<usize> {
-        let received = self.after_the_end(end)?;
-        let count = usize::from(received.is_some());
-        out.extend(received);
-        Ok(count)
+    // `recv` without waiting: `WouldBlock` when there is nothing yet.
+    fn try_recv(&self) -> Received {
+        let mut receiving = lock(&self.receiving);
+        if let Some(received) = self.take_pending(&mut receiving) {
+            return received;
+        }
+        loop {
+            let received = self.read(&mut receiving.partial);
+            if let Some(received) = self.note_received(received) {
+                return received;
+            }
+        }
     }
 
-    // One batch of reads, without waiting, its parts assembled. `WouldBlock` when the kernel
-    // has nothing, which clears the readiness. An error of a message that comes after others
-    // that are delivered is left for the next call.
-    fn receive_batch_once(
+    // The next message or notification that the kernel holds.
+    fn read(&self, partial: &mut Option<PartialMessage>) -> Received {
+        receive::receive_message(partial, self.max_message_size(), |buffer| {
+            sys::sctp_recvmsg_once(self.as_fd(), buffer)
+        })
+    }
+
+    fn take_pending(&self, receiving: &mut Receiving) -> Option<Received> {
+        let received = receiving.pending.pop_front()?;
+        self.has_pending
+            .store(!receiving.pending.is_empty(), Ordering::Release);
+        Some(received)
+    }
+
+    fn leave_pending(&self, receiving: &mut Receiving, received: Received) {
+        receiving.pending.push_back(received);
+        self.has_pending.store(true, Ordering::Release);
+    }
+
+    // `recv_many` without waiting.
+    fn try_recv_many(
         &self,
-        fd: BorrowedFd<'_>,
         out: &mut Vec<NotificationOrData>,
         limit: usize,
-    ) -> std::io::Result<Batch> {
-        let mut partial = lock(&self.partial);
+    ) -> std::io::Result<usize> {
+        let mut receiving = lock(&self.receiving);
         let mut results = RESULTS.take();
-        let read = SLOTS.with_borrow_mut(|slots| {
+        let received = loop {
+            // What is pending has one item at most in a batch
+            if let Some(received) = self.take_pending(&mut receiving) {
+                break received.map(|received| {
+                    let count = usize::from(received.is_some());
+                    out.extend(received);
+                    count
+                });
+            }
+            if let Err(error) = self.read_batch(&mut receiving.partial, limit, &mut results) {
+                // Mostly `WouldBlock`
+                match self.note_received(Err(error)) {
+                    Some(end) => break end.map(|_| 0),
+                    None => continue,
+                }
+            }
+            let mut delivered = 0;
+            let mut end = None;
+            for result in results.drain(..) {
+                let is_end = matches!(result, Ok(None));
+                match self.note_received(result) {
+                    None => {}
+                    Some(Ok(Some(received))) => {
+                        out.push(received);
+                        delivered += 1;
+                    }
+                    // Nothing comes after the end, which every later call returns
+                    Some(received) if is_end => {
+                        end = Some(received);
+                        break;
+                    }
+                    Some(error) => self.leave_pending(&mut receiving, error),
+                }
+            }
+            match end {
+                _ if delivered > 0 => break Ok(delivered),
+                Some(end) if receiving.pending.is_empty() => break end.map(|_| 0),
+                _ => {}
+            }
+        };
+        // The vector stays for the next batch
+        RESULTS.set(results);
+        received
+    }
+
+    // The messages and notifications that one batch of reads makes whole. `WouldBlock` when
+    // the kernel has nothing.
+    fn read_batch(
+        &self,
+        partial: &mut Option<PartialMessage>,
+        limit: usize,
+        results: &mut Vec<Received>,
+    ) -> std::io::Result<()> {
+        SLOTS.with_borrow_mut(|slots| {
             let slots = slots.get_or_insert_with(sys::Slots::new);
-            match sys::sctp_recvmmsg_once(fd, slots, limit) {
+            match sys::sctp_recvmmsg_once(self.as_fd(), slots, limit) {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
                 Err(error) => return Err(error),
             }
             let slots = &*slots;
             receive::receive_batch(
-                &mut partial,
+                partial,
                 self.max_message_size(),
                 slots
                     .pieces()
                     .iter()
                     .enumerate()
                     .map(|(index, piece)| (slots.octets(index, piece), piece)),
-                &mut results,
+                results,
             );
             Ok(())
-        });
-        if let Err(error) = read {
-            // Mostly `WouldBlock`: the vector stays for the next batch
-            RESULTS.set(results);
-            return Err(error);
-        }
-        drop(partial);
-        let mut delivered = 0;
-        let mut first_error = None;
-        let mut end = false;
-        for result in results.drain(..) {
-            match self.note_received(result) {
-                None => {}
-                Some(Ok(Some(received))) => {
-                    out.push(received);
-                    delivered += 1;
-                }
-                // Nothing comes after the end
-                Some(Ok(None)) => end = true,
-                Some(Err(error)) if delivered == 0 && first_error.is_none() => {
-                    first_error = Some(error);
-                }
-                Some(Err(error)) => self.leave_pending(error),
-            }
-        }
-        RESULTS.set(results);
-        if let Some(error) = first_error {
-            if delivered == 0 {
-                return Err(error);
-            }
-            self.leave_pending(error);
-        }
-        Ok(if delivered > 0 {
-            Batch::Delivered(delivered)
-        } else if end {
-            Batch::End
-        } else {
-            Batch::Parts
         })
     }
 
@@ -594,7 +556,9 @@ impl SocketCore {
         let attempt = || self.ends.send().map_or_else(&attempt, Err);
         // Made before each attempt: what changes after the attempt is not missed
         let mut changed = pin!(self.io.changed());
-        let mut sent = pin!(self.io.fd.async_io(Interest::WRITABLE, |_| attempt()));
+        // An abort is an error of the socket, which does not make it writable
+        let interest = Interest::WRITABLE | Interest::ERROR;
+        let mut sent = pin!(self.io.fd.async_io(interest, |_| attempt()));
         let mut waits = false;
         poll_fn(|cx| {
             loop {
@@ -622,16 +586,20 @@ impl SocketCore {
         attempt: impl Fn() -> std::io::Result<R>,
     ) -> Poll<std::io::Result<R>> {
         let attempt = || self.ends.send().map_or_else(&attempt, Err);
-        while let Poll::Ready(guard) = self.io.fd.poll_write_ready(cx) {
-            if let Ok(sent) = guard?.try_io(|_| attempt()) {
+        loop {
+            while let Poll::Ready(guard) = self.io.fd.poll_write_ready(cx) {
+                if let Ok(sent) = guard?.try_io(|_| attempt()) {
+                    return Poll::Ready(sent);
+                }
+            }
+            if self.io.is_writable(cx) {
+                return Poll::Pending;
+            }
+            ready!(self.polled_wait.poll(&self.io, cx));
+            if let Some(sent) = unless_it_blocks(attempt()) {
                 return Poll::Ready(sent);
             }
         }
-        if self.io.is_writable(cx) {
-            return Poll::Pending;
-        }
-        self.io.wake_at_change(cx.waker());
-        unless_it_blocks(attempt()).map_or(Poll::Pending, Poll::Ready)
     }
 
     // One batch of sends.
@@ -641,8 +609,7 @@ impl SocketCore {
             .map_err(|error| self.send_error(error, assoc_id, first.len(), options))
     }
 
-    // The error of a send of `octets` octets. This call may be the one that Linux tells of the
-    // end.
+    // The error of a send of `octets` octets.
     fn send_error(
         &self,
         error: std::io::Error,
@@ -653,7 +620,11 @@ impl SocketCore {
         if error.kind() == std::io::ErrorKind::WouldBlock {
             return error;
         }
-        self.note_error(&error);
+        if self.ends.send().is_none() && self.association_is_gone() {
+            // Linux gave its end to another call, if to any
+            let mut receiving = lock(&self.receiving);
+            self.settle(|| self.read_to_the_end(&mut receiving));
+        }
         if let Some(end) = self.ends.send() {
             return end;
         }
@@ -685,7 +656,9 @@ impl SocketCore {
         messages: &[impl Outgoing],
     ) -> std::io::Result<usize> {
         let _sending = lock(&self.sending);
-        FLAGS.with_borrow_mut(|flags| Self::send_flagged(fd, messages, flags))
+        FLAGS
+            .with_borrow_mut(|flags| Self::send_flagged(fd, messages, flags))
+            .inspect_err(|error| self.note_error(error))
     }
 
     // `send_batch_once`, with a vector of the thread for the flags.
@@ -762,108 +735,91 @@ impl SocketCore {
         Ok(sent)
     }
 
-    // What `recv` returns once the end is known: what the kernel still holds of the
-    // association, which a `send` may have learned the end of before it was read, and then
-    // the end itself, at each call. Nothing more arrives, so this does not wait.
-    fn after_the_end(
-        &self,
-        end: std::io::Result<()>,
-    ) -> std::io::Result<Option<NotificationOrData>> {
-        loop {
-            match self.receive_once(self.as_fd()) {
-                Ok(Some(NotificationOrData::Notification(notification)))
-                    if self.quiet(&notification) => {}
-                Ok(Some(received)) => return Ok(Some(received)),
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                    // A message longer than the limit was discarded: the caller is told
-                    return Err(error);
-                }
-                Ok(None) | Err(_) => return end.map(|()| None),
-            }
-        }
-    }
-
-    // Remembers the end of the association of a one-to-one socket when `received` is a sign
-    // of it. `None` for a notification that the caller has not subscribed to.
-    fn note_received(
-        &self,
-        received: std::io::Result<Option<NotificationOrData>>,
-    ) -> Option<std::io::Result<Option<NotificationOrData>>> {
-        if self.style != SocketToAssociation::OneToOne {
-            if let Ok(Some(NotificationOrData::Notification(notification))) = &received
-                && self.quiet(notification)
-            {
-                return None;
-            }
-            return Some(received);
-        }
+    // What the caller gets of `received`, which a read gave that still holds `receiving`:
+    // nothing of a notification that the caller has not subscribed to, and the end once the
+    // kernel holds nothing more. Linux tells the end once, to one call: it is recorded here.
+    fn note_received(&self, received: Received) -> Option<Received> {
         match &received {
-            Ok(Some(NotificationOrData::Notification(
-                notification @ Notification::AssociationChange(change),
-            ))) => {
+            Ok(Some(NotificationOrData::Notification(notification))) => {
                 let quiet = self.quiet(notification);
-                match change.state {
-                    AssocChangeState::ShutdownComplete => self.set_end(End::ShutDown),
-                    // The error of the socket says whether the peer aborted or was lost. A
-                    // `send` that has taken it has recorded the end already.
-                    AssocChangeState::CommLost => self.set_end(End::Error(
-                        sys::socket_error(self.as_fd())
-                            .ok()
-                            .filter(|error| *error != 0)
-                            .unwrap_or(libc::ECONNRESET),
-                    )),
-                    _ => {}
-                }
-                if quiet {
-                    return None;
-                }
-            }
-            // The end of the stream: the peer shut the association down, unless this side
-            // has only stopped reading
-            Ok(None) => {
-                if self.ends.recv().is_none() {
-                    self.set_end(End::ShutDown);
-                }
-                // Another call may have recorded the end first, and shut the socket down
-                // for reading to wake this one: the end that was recorded is the answer
-                if let Some(end) = self.ends.recv() {
-                    return Some(end.map(|()| None));
-                }
-            }
-            Err(error) => {
-                self.note_error(error);
-                if error.raw_os_error().is_some()
-                    && let Some(end) = self.ends.recv()
+                if self.style == SocketToAssociation::OneToOne
+                    && let Some(end) = End::of_notification(notification)
                 {
-                    return Some(end.map(|()| None));
+                    self.settle(|| end);
+                }
+                return (!quiet).then_some(received);
+            }
+            Ok(Some(NotificationOrData::Data(_))) => return Some(received),
+            // A message longer than the limit was discarded: the caller is told
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Some(received),
+            Err(error) => self.note_error(error),
+            // The peer shut the association down, unless this side has shut it down for
+            // reading, or the end has been told
+            Ok(None) => {
+                if self.style == SocketToAssociation::OneToOne && self.ends.recv().is_none() {
+                    self.settle(|| End::ShutDown);
                 }
             }
-            Ok(Some(NotificationOrData::Notification(notification)))
-                if self.quiet(notification) =>
-            {
-                return None;
-            }
-            Ok(Some(_)) => {}
         }
-        Some(received)
+        Some(match self.ends.recv() {
+            Some(end) => end.map(|()| None),
+            None => received,
+        })
     }
 
-    // Remembers the end of the association of a one-to-one socket when a call failed with
-    // `error` and the association is gone: that error is the last thing Linux says of it, to
-    // this call alone. Another error leaves the association as it was.
+    // Records the end of the association of a one-to-one socket when Linux tells it to a call
+    // that fails with `error`. The call still holds `receiving` or `sending`: another call
+    // that finds the association gone, without the error, waits for this one in `settle`.
     fn note_error(&self, error: &std::io::Error) {
-        if self.style != SocketToAssociation::OneToOne {
+        if self.style == SocketToAssociation::OneToOne
+            && let Some(end) = error.raw_os_error().and_then(End::of_error)
+            && self.association_is_gone()
+        {
+            self.set_end(end);
+        }
+    }
+
+    // Whether a one-to-one socket has no association any more.
+    fn association_is_gone(&self) -> bool {
+        self.style == SocketToAssociation::OneToOne
+            && sys::sctp_get_status_internal(self.as_fd(), 0)
+                .is_err_and(|status| status.raw_os_error() == Some(libc::EINVAL))
+    }
+
+    // Records the end of the association when a call has found it gone and Linux has not told
+    // it how. The caller holds `receiving`, so that no other call is about to record the end.
+    // `otherwise` is the end if Linux has told no call.
+    fn settle(&self, otherwise: impl FnOnce() -> End) {
+        let _sending = lock(&self.sending);
+        if self.ends.association_has_ended() {
             return;
         }
-        let gone = sys::sctp_get_status_internal(self.as_fd(), 0)
-            .is_err_and(|status| status.raw_os_error() == Some(libc::EINVAL));
-        if let (Some(number), true) = (error.raw_os_error(), gone) {
-            // What a send gets of an association that was shut down, or that is shutting
-            // down: one that was aborted or lost gives its own error first
-            self.set_end(match number {
-                libc::EPIPE | libc::ESHUTDOWN => End::ShutDown,
-                number => End::Error(number),
-            });
+        let error = sys::socket_error(self.as_fd()).unwrap_or(0);
+        self.set_end(End::of_error(error).unwrap_or_else(otherwise));
+    }
+
+    // How the association ended, as its last notification tells it, for a send that Linux did
+    // not tell: the association ended before it was accepted. What the kernel holds before
+    // that notification is left for `recv`.
+    fn read_to_the_end(&self, receiving: &mut Receiving) -> End {
+        loop {
+            let received = self.read(&mut receiving.partial);
+            match &received {
+                Ok(Some(NotificationOrData::Notification(notification))) => {
+                    let end = End::of_notification(notification);
+                    if !self.quiet(notification) {
+                        self.leave_pending(receiving, received);
+                    }
+                    if let Some(end) = end {
+                        return end;
+                    }
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::InvalidData => {
+                    return End::ShutDown;
+                }
+                Ok(None) => return End::ShutDown,
+                _ => self.leave_pending(receiving, received),
+            }
         }
     }
 
@@ -948,6 +904,7 @@ impl SocketCore {
         let sent = {
             let _sending = lock(&self.sending);
             sys::sctp_sendmsg_once(self.as_fd(), to, payload, info)
+                .inspect_err(|error| self.note_error(error))
         };
         sent.map_err(|error| self.send_error(error, assoc_id, payload.len(), options))
     }
@@ -1035,16 +992,16 @@ mod tests {
             })
             .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-            *core.partial.lock().unwrap() = partial;
+            core.receiving.lock().unwrap().partial = partial;
             let error = core.peeloff(7).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
             assert_eq!(error.raw_os_error(), None, "peeloff reached the kernel");
-            assert!(core.partial.lock().unwrap().is_some());
+            assert!(core.receiving.lock().unwrap().partial.is_some());
             if !notification {
                 // The kernel's `EINVAL`, said in words: the endpoint has no association 8
                 let error = core.peeloff(8).unwrap_err();
                 assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-                assert!(core.partial.lock().unwrap().is_some());
+                assert!(core.receiving.lock().unwrap().partial.is_some());
             }
         }
     }
@@ -1103,6 +1060,44 @@ mod tests {
             let sent = SocketCore::send_flagged(peer.as_fd(), &messages, &mut flags);
             assert_eq!(sent.unwrap(), 2);
             assert_eq!(flags, [true, false, false]);
+        });
+    }
+
+    /// Linux tells one call how the association ended. Another call that finds it gone before
+    /// that one has recorded it waits, and returns the same end.
+    #[test]
+    fn a_call_waits_for_the_one_that_linux_has_told_the_end() {
+        crate::bounded(|| async {
+            for told_to_a_send in [true, false] {
+                let (listener, address) = listening(SocketToAssociation::OneToOne);
+                let peer = peer_that_sent(address, b"last").await;
+                let (core, _) = listener.accept().await.unwrap();
+                peer.abort(b"").unwrap();
+                while !core.association_is_gone() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                std::thread::scope(|scope| {
+                    // The call that Linux told: it holds its lock until it has recorded the end
+                    let sending = told_to_a_send.then(|| lock(&core.sending));
+                    let receiving = (!told_to_a_send).then(|| lock(&core.receiving));
+                    assert_eq!(sys::socket_error(core.as_fd()).unwrap(), libc::ECONNRESET);
+                    let other = scope.spawn(|| {
+                        if told_to_a_send {
+                            assert!(matches!(core.try_recv(), Ok(Some(_))));
+                            return core.try_recv().map(|_| ());
+                        }
+                        let options = crate::SendOptions::new();
+                        core.try_send(None, 0, b"late", options)
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    assert!(!other.is_finished());
+                    // Another error than that of the notification says where the end comes from
+                    core.note_error(&std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    drop((sending, receiving));
+                    let error = other.join().unwrap().unwrap_err();
+                    assert_eq!(error.raw_os_error(), Some(libc::ETIMEDOUT));
+                });
+            }
         });
     }
 

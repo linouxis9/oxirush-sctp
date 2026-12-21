@@ -8,6 +8,9 @@ use std::net::Shutdown;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The longest wait of a test, whatever the load of the machine.
+const WAIT: Duration = Duration::from_secs(10);
+
 async fn pair() -> (ConnectedSocket, ConnectedSocket) {
     pair_with_buffers(None).await
 }
@@ -43,6 +46,66 @@ async fn fill(socket: &ConnectedSocket) {
             }
             Err(_) => waits += 1,
         }
+    }
+}
+
+/// Sends one message in the way of `kind`: `send`, `send_many` or `poll_send`.
+async fn send_by(kind: usize, socket: &ConnectedSocket) -> std::io::Result<()> {
+    let options = SendOptions::new();
+    match kind {
+        0 => socket.send(b"late", options).await,
+        1 => socket.send_many(&[(b"late", options)]).await.map(|_| ()),
+        _ => std::future::poll_fn(|cx| socket.poll_send(cx, b"late", options)).await,
+    }
+}
+
+/// Receives everything until the end, in the way of `kind`: `recv`, `recv_many` or
+/// `poll_recv`. The payloads, and the error number of the end if the association was not shut
+/// down.
+async fn recv_all(kind: usize, socket: &ConnectedSocket) -> (Vec<Vec<u8>>, Option<i32>) {
+    let mut received = Vec::new();
+    let end = tokio::time::timeout(WAIT, async {
+        loop {
+            let one = match kind {
+                0 => socket.recv().await,
+                1 => match socket.recv_many(&mut received, 8).await {
+                    Ok(0) => Ok(None),
+                    Ok(_) => continue,
+                    Err(error) => Err(error),
+                },
+                _ => std::future::poll_fn(|cx| socket.poll_recv(cx)).await,
+            };
+            match one {
+                Ok(Some(one)) => received.push(one),
+                Ok(None) => return None,
+                Err(error) => return error.raw_os_error(),
+            }
+        }
+    });
+    let end = end.await.expect("receive waits after the end");
+    let payloads = received
+        .into_iter()
+        .filter_map(|received| match received {
+            NotificationOrData::Data(message) => Some(message.payload),
+            _ => None,
+        })
+        .collect();
+    (payloads, end)
+}
+
+/// Closes `socket` with an abort of its association.
+fn abort(socket: ConnectedSocket) {
+    socket.options().set_linger(Some(Duration::ZERO)).unwrap();
+}
+
+/// Waits until the peer has acknowledged everything that `socket` sent.
+async fn arrived(socket: &ConnectedSocket) {
+    loop {
+        let status = socket.status().unwrap();
+        if (status.unacked_data, status.pending_data) == (0, 0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -164,8 +227,7 @@ async fn a_shutdown_by_the_peer_that_a_send_sees_first_is_the_end_for_receive() 
 #[tokio::test]
 async fn an_abort_by_the_peer_is_the_same_error_on_every_call() {
     let (client, peer) = pair().await;
-    client.options().set_linger(Some(Duration::ZERO)).unwrap();
-    drop(client);
+    abort(client);
     for _ in 0..3 {
         let error = recv(&peer).await.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ECONNRESET));
@@ -185,8 +247,7 @@ async fn an_abort_by_the_peer_is_the_same_error_on_every_call() {
 #[tokio::test]
 async fn an_abort_that_a_send_sees_first_is_the_same_error_for_receive() {
     let (client, peer) = pair().await;
-    client.options().set_linger(Some(Duration::ZERO)).unwrap();
-    drop(client);
+    abort(client);
     let error = send_until_it_fails(&peer).await;
     assert_eq!(error.raw_os_error(), Some(libc::ECONNRESET), "{error}");
     // The next send too: the association is gone, which Linux tells the first call alone
@@ -212,8 +273,7 @@ async fn an_abort_with_association_events_is_a_notification_then_the_error() {
         peer.options()
             .subscribe_events(&[Event::Association])
             .unwrap();
-        client.options().set_linger(Some(Duration::ZERO)).unwrap();
-        drop(client);
+        abort(client);
         if send_first {
             send_until_it_fails(&peer).await;
         }
@@ -282,8 +342,7 @@ async fn a_receive_loop_ends_after_an_abort_that_the_sending_task_saw() {
             };
             tokio::time::sleep(Duration::from_micros(500 + (trial * 37) % 1500)).await;
             // The peer never read what it was sent: a zero linger aborts.
-            peer.options().set_linger(Some(Duration::ZERO)).unwrap();
-            drop(peer);
+            abort(peer);
             let sent = tokio::time::timeout(Duration::from_secs(2), sender)
                 .await
                 .expect("the sending task learns of the abort")
@@ -411,13 +470,113 @@ async fn a_shutdown_of_both_directions_ends_both() {
     assert!(is_end(&recv(&peer).await));
 }
 
-/// Sends one message in the way of `kind`: `send`, `send_many` or `poll_send`.
-async fn send_by(kind: usize, socket: &ConnectedSocket) -> std::io::Result<()> {
-    let options = SendOptions::new();
-    match kind {
-        0 => socket.send(b"late", options).await,
-        1 => socket.send_many(&[(b"late", options)]).await.map(|_| ()),
-        _ => std::future::poll_fn(|cx| socket.poll_send(cx, b"late", options)).await,
+/// The peer aborts while several tasks send. Linux tells one call alone of the abort, and each
+/// of the others that the association is gone: every task learns of the abort all the same,
+/// and none of a shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_is_an_abort_for_every_task_that_sends() {
+    for round in 0..300 {
+        let (client, peer) = pair().await;
+        let client = Arc::new(client);
+        // One task polls: a poll keeps the waker of the last one alone
+        let senders: Vec<_> = [0, 1, 2, 0, 1, 0]
+            .into_iter()
+            .map(|kind| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    loop {
+                        if let Err(error) = send_by(kind, &client).await {
+                            return error.raw_os_error();
+                        }
+                        // With and without a full send buffer at the abort
+                        if round % 2 == 0 {
+                            tokio::time::sleep(Duration::from_micros(50)).await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        abort(peer);
+        for sender in senders {
+            let sent = tokio::time::timeout(WAIT, sender).await;
+            let error = sent.expect("a send waits after the abort").unwrap();
+            assert_eq!(error, Some(libc::ECONNRESET), "round {round}");
+        }
+        let received = client.recv().await.map(|received| received.is_some());
+        let error = received.expect_err("the association was aborted");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ECONNRESET),
+            "round {round}"
+        );
+    }
+}
+
+/// The peer aborts while a send waits for room and no task receives: the send ends.
+#[tokio::test]
+async fn an_abort_ends_a_send_that_waits_for_room() {
+    for kind in 0..3 {
+        let (client, peer) = pair_with_buffers(Some(8192)).await;
+        fill(&client).await;
+        let client = Arc::new(client);
+        let sender = tokio::spawn({
+            let client = client.clone();
+            async move { send_by(kind, &client).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!sender.is_finished());
+        abort(peer);
+        let sent = tokio::time::timeout(WAIT, sender).await;
+        let error = sent.unwrap_or_else(|_| panic!("send {kind} still waits"));
+        assert_eq!(
+            error.unwrap().unwrap_err().raw_os_error(),
+            Some(libc::ECONNRESET)
+        );
+        let (_, end) = recv_all(kind, &client).await;
+        assert_eq!(end, Some(libc::ECONNRESET));
+    }
+}
+
+/// The association ends before it is accepted. Linux tells the listener of an abort, and the
+/// accepted socket nothing: a send says how the association ended all the same, and the
+/// messages that had come are received after it.
+#[tokio::test]
+async fn an_association_that_ended_before_it_was_accepted_says_how() {
+    for (aborted, kind) in [true, false]
+        .into_iter()
+        .flat_map(|aborted| (0..3).map(move |kind| (aborted, kind)))
+    {
+        let socket = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let client = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        client.options().set_nodelay(true).unwrap();
+        let client = client
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        for payload in [b"one", b"two"] {
+            client.send(payload, SendOptions::new()).await.unwrap();
+        }
+        arrived(&client).await;
+        if aborted {
+            abort(client);
+        } else {
+            client.close(Duration::from_secs(5)).await.unwrap();
+        }
+        let (accepted, _) = listener.accept().await.unwrap();
+        let end = aborted.then_some(libc::ECONNRESET);
+        for later in 0..3 {
+            let sent = tokio::time::timeout(WAIT, send_by((kind + later) % 3, &accepted)).await;
+            let error = sent.expect("a send waits").unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(end.unwrap_or(libc::EPIPE)));
+        }
+        let (payloads, ended) = recv_all(kind, &accepted).await;
+        assert_eq!(payloads, [b"one", b"two"]);
+        assert_eq!(ended, end);
     }
 }
 
@@ -438,9 +597,8 @@ fn a_shutdown_with_a_full_send_buffer_ends_every_send() {
                 .collect();
             tokio::time::sleep(Duration::from_millis(50)).await;
             client.shutdown(how).unwrap();
-            let bound = Duration::from_secs(5);
             for (kind, task) in waiting.into_iter().enumerate() {
-                let sent = tokio::time::timeout(bound, task).await;
+                let sent = tokio::time::timeout(WAIT, task).await;
                 let error = sent
                     .unwrap_or_else(|_| panic!("send {kind} still waits after {how:?}"))
                     .unwrap()
@@ -448,7 +606,7 @@ fn a_shutdown_with_a_full_send_buffer_ends_every_send() {
                 assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{how:?}");
             }
             for kind in 0..3 {
-                let sent = tokio::time::timeout(bound, send_by(kind, &client)).await;
+                let sent = tokio::time::timeout(WAIT, send_by(kind, &client)).await;
                 let error = sent
                     .unwrap_or_else(|_| panic!("send {kind} waits after {how:?}"))
                     .unwrap_err();
@@ -461,7 +619,7 @@ fn a_shutdown_with_a_full_send_buffer_ends_every_send() {
 #[tokio::test]
 async fn every_waiting_receiver_learns_of_the_end() {
     // After a shutdown of this side, and after an abort by the peer.
-    for abort in [false, true] {
+    for aborted in [false, true] {
         let (client, peer) = pair().await;
         let client = Arc::new(client);
         let waiting: Vec<_> = (0..3)
@@ -472,15 +630,14 @@ async fn every_waiting_receiver_learns_of_the_end() {
             .collect();
         // Let the three tasks wait before the association ends.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if abort {
-            peer.options().set_linger(Some(Duration::ZERO)).unwrap();
-            drop(peer);
+        if aborted {
+            abort(peer);
         } else {
             client.shutdown(Shutdown::Write).unwrap();
         }
         for task in waiting {
             let received = task.await.unwrap();
-            if abort {
+            if aborted {
                 assert_eq!(error_number(received), Some(libc::ECONNRESET));
             } else {
                 assert!(is_end(&received), "{received:?}");

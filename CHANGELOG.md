@@ -6,6 +6,9 @@
 
 - `send` returns `BrokenPipe` at once after `shutdown(Write)` or `shutdown(Both)`. With a full
   send buffer it waited for the peer, or blocked the thread of the runtime.
+- After an abort, or after the loss of the peer, every task gets the error. When several tasks used
+  the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
+- `send` returns the end of an association that ended before it was accepted. It waited for ever.
 - Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of
   them could wait forever.
 - `send` returns `BrokenPipe` while the association shuts down. It could return the error 108

@@ -1,8 +1,7 @@
 //! What `recv` and `send` of a one-to-one socket return once they have ended, at each call.
-use super::lock;
+use crate::{AssocChangeState, Notification};
 use std::net::Shutdown;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// How the association ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +10,31 @@ pub(super) enum End {
     ShutDown,
     /// The peer aborted it or was lost: the error number of the kernel.
     Error(i32),
+}
+
+impl End {
+    /// The end that a call has learned of which failed with `error`. Another error says
+    /// nothing of the association.
+    pub(super) fn of_error(error: i32) -> Option<Self> {
+        matches!(
+            error,
+            libc::ECONNRESET | libc::ETIMEDOUT | libc::ECONNABORTED | libc::ECONNREFUSED
+        )
+        .then_some(Self::Error(error))
+    }
+
+    /// The end that `notification` tells. It does not say whether the peer aborted the
+    /// association or was lost.
+    pub(super) fn of_notification(notification: &Notification) -> Option<Self> {
+        let Notification::AssociationChange(change) = notification else {
+            return None;
+        };
+        match change.state {
+            AssocChangeState::ShutdownComplete => Some(Self::ShutDown),
+            AssocChangeState::CommLost => Some(Self::Error(libc::ECONNRESET)),
+            _ => None,
+        }
+    }
 }
 
 // `recv` or `send` goes on.
@@ -24,8 +48,8 @@ const END_OF_STREAM: i32 = -1;
 pub(super) struct Ends {
     recv: AtomicI32,
     send: AtomicI32,
-    // Held by who writes, so that one end of the association is told to both.
-    writing: Mutex<()>,
+    // Whether the association has ended, whatever this side has shut down before.
+    association: AtomicBool,
 }
 
 impl Ends {
@@ -46,20 +70,25 @@ impl Ends {
         }
     }
 
+    /// Whether a call has learned of the end of the association.
+    pub(super) fn association_has_ended(&self) -> bool {
+        self.association.load(Ordering::Acquire)
+    }
+
     /// The association has ended. Whether `recv` ends with it.
     pub(super) fn set(&self, end: End) -> bool {
         let (recv, send) = match end {
             End::ShutDown => (END_OF_STREAM, libc::EPIPE),
             End::Error(error) => (error, error),
         };
-        let _writing = lock(&self.writing);
         set_if_open(&self.send, send);
-        set_if_open(&self.recv, recv)
+        let ended = set_if_open(&self.recv, recv);
+        self.association.store(true, Ordering::Release);
+        ended
     }
 
     /// This side shuts the socket down.
     pub(super) fn shut_down(&self, how: Shutdown) {
-        let _writing = lock(&self.writing);
         if how != Shutdown::Write {
             set_if_open(&self.recv, END_OF_STREAM);
         }
@@ -92,6 +121,7 @@ mod tests {
     fn the_first_end_counts() {
         let ends = Ends::default();
         assert_eq!((recv(&ends), send(&ends)), (None, None));
+        assert!(!ends.association_has_ended());
         assert!(ends.set(End::Error(libc::ECONNRESET)));
         assert!(!ends.set(End::ShutDown));
         ends.shut_down(Shutdown::Both);
@@ -118,7 +148,9 @@ mod tests {
             ends.shut_down(how);
             assert_eq!(recv(&ends).is_some(), how != Shutdown::Write);
             assert_eq!(send(&ends).is_some(), how != Shutdown::Read);
+            assert!(!ends.association_has_ended());
             assert_eq!(ends.set(End::Error(timeout)), how == Shutdown::Write);
+            assert!(ends.association_has_ended());
             assert_eq!((recv(&ends), send(&ends)), (ended_recv, ended_send));
         }
     }
