@@ -1,6 +1,5 @@
 //! `OneToManyEndpoint`: a socket with many associations.
 use crate::internal::{SocketCore, sys};
-use crate::types::internal::SndInfoWire;
 use crate::{
     AssociationId, BindxFlags, ConnStatus, ConnectedSocket, NotificationOrData, SendOptions,
     SocketOptions,
@@ -194,8 +193,8 @@ impl OneToManyEndpoint {
     /// This does not wait. Subscribe to [`Event::Association`][crate::Event::Association] to learn when
     /// the association has ended.
     pub fn shutdown(&self, assoc_id: AssociationId) -> std::io::Result<()> {
-        let info = SndInfoWire::control(crate::consts::SCTP_EOF, assoc_id);
-        sys::sctp_sendmsg_once(self.as_fd(), None, &[], info)
+        self.core
+            .send_control(crate::consts::SCTP_EOF, assoc_id, &[])
     }
 
     /// Aborts one association. Messages that were not delivered are lost.
@@ -203,8 +202,8 @@ impl OneToManyEndpoint {
     /// The peer gets `reason` in its notification
     /// ([`AssociationChange::info`][crate::AssociationChange]).
     pub fn abort(&self, assoc_id: AssociationId, reason: &[u8]) -> std::io::Result<()> {
-        let info = SndInfoWire::control(crate::consts::SCTP_ABORT, assoc_id);
-        sys::sctp_sendmsg_once(self.as_fd(), None, reason, info)
+        self.core
+            .send_control(crate::consts::SCTP_ABORT, assoc_id, reason)
     }
 
     /// Moves an association to its own socket.

@@ -25,7 +25,8 @@ fn event_enabled(socket: &impl AsRawFd, event: Event) -> bool {
 }
 
 /// An event that the kernel refuses is not offered: every `Event` subscribes and
-/// unsubscribes, one by one and together.
+/// unsubscribes, one by one and together. The association changes are always subscribed in the
+/// kernel, for the crate.
 #[tokio::test]
 async fn every_event_that_is_offered_can_be_subscribed() {
     let events = [
@@ -38,8 +39,9 @@ async fn every_event_that_is_offered_can_be_subscribed() {
         Event::SendFailure,
     ];
     let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
+    let crate_has = |event| event == Event::Association;
     for event in events {
-        assert!(!event_enabled(&socket, event), "{event:?}");
+        assert_eq!(event_enabled(&socket, event), crate_has(event), "{event:?}");
         socket
             .options()
             .subscribe_events(&[event])
@@ -48,7 +50,7 @@ async fn every_event_that_is_offered_can_be_subscribed() {
     }
     socket.options().unsubscribe_events(&events).unwrap();
     for event in events {
-        assert!(!event_enabled(&socket, event), "{event:?}");
+        assert_eq!(event_enabled(&socket, event), crate_has(event), "{event:?}");
     }
 }
 

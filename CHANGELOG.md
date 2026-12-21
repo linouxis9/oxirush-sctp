@@ -9,6 +9,10 @@
 - After an abort, or after the loss of the peer, every task gets the error. When several tasks used
   the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
 - `send` returns the end of an association that ended before it was accepted. It waited for ever.
+- A `send` on an endpoint that waits for room returns `BrokenPipe` when its association ends. It
+  could wait for ever.
+- `send` returns `BrokenPipe` at once while the association shuts down. With a full send buffer it
+  waited for the peer.
 - A loop of `send`, `recv`, `recv_many` or `accept` lets the other tasks of its thread run.
 - Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of
   them could wait forever.

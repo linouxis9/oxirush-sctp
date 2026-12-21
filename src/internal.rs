@@ -21,7 +21,7 @@ mod notifications;
 mod receive;
 pub(crate) mod sys;
 use ends::{End, Ends};
-use io::{Io, PolledWait};
+use io::{Io, Wait};
 use receive::{DEFAULT_MAX_MESSAGE_SIZE, PartialMessage};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -64,8 +64,8 @@ pub(crate) struct SocketCore {
     // it here, and repeats it.
     ends: Ends,
     // The association changes are subscribed for the crate alone and not passed on to the
-    // caller, who has not asked for them: `recv` of a one-to-one socket learns of the end of
-    // its association through them.
+    // caller, who has not asked for them: `recv` of a one-to-one socket, and the sends of an
+    // endpoint that wait, learn of the end of an association through them.
     quiet_changes: AtomicBool,
     // The association came up while its changes were the crate's alone: the notification of
     // that, which comes first, is not passed on to a caller who subscribes to them later.
@@ -74,7 +74,8 @@ pub(crate) struct SocketCore {
     // that it found in the send buffer, which no send of another task takes meanwhile. A send
     // that the kernel tells of the end records it before it lets go.
     sending: Mutex<()>,
-    polled_wait: PolledWait,
+    // The wait of the last `poll_send` that had to wait.
+    polled_wait: Mutex<Wait>,
 }
 
 std::thread_local! {
@@ -136,16 +137,14 @@ impl SocketCore {
         // peeled-off sockets inherit the setting.
         sys::request_rcvinfo_internal(fd.as_fd())?;
         let core = Self::register(fd, style)?;
-        // Listeners, the associations that they accept and those that connect.
-        if style == SocketToAssociation::OneToOne {
-            core.hear_of_the_end()?;
-        }
+        core.hear_of_the_end()?;
         Ok(core)
     }
 
-    // On a one-to-one socket, the association changes, which make the socket readable when
-    // the association ends: Linux reports an abort as an error alone otherwise, which wakes
-    // `recv` and not a caller of `poll_recv`, who waits for the socket to be readable.
+    // Subscribes to the association changes for the crate alone. They make the socket
+    // readable when an association ends. Linux reports an abort as an error alone otherwise,
+    // which wakes `recv` of a one-to-one socket and not a caller of `poll_recv`, who waits for
+    // the socket to be readable; and it tells an endpoint nothing.
     fn hear_of_the_end(&self) -> std::io::Result<()> {
         if !sys::sctp_event_subscribed_internal(self.as_fd(), Event::Association)? {
             sys::sctp_subscribe_event_internal(self.as_fd(), Event::Association, true)?;
@@ -180,7 +179,7 @@ impl SocketCore {
             quiet_changes: AtomicBool::new(false),
             quiet_comm_up: AtomicBool::new(false),
             sending: Mutex::new(()),
-            polled_wait: PolledWait::default(),
+            polled_wait: Mutex::new(Wait::default()),
         })
     }
 
@@ -282,12 +281,17 @@ impl SocketCore {
 
     fn accepted(&self, fd: OwnedFd) -> std::io::Result<Self> {
         let accepted = Self::from_association(fd)?;
-        accepted.set_max_message_size(self.max_message_size());
-        // It has the subscriptions of this socket.
-        let quiet = self.quiet_changes.load(Ordering::Acquire);
-        accepted.quiet_changes.store(quiet, Ordering::Release);
-        accepted.came_up();
+        accepted.inherit(self);
         Ok(accepted)
+    }
+
+    // The settings of `parent`, which accepted this association or had it. Linux has given it
+    // the subscriptions of `parent`.
+    fn inherit(&self, parent: &Self) {
+        self.set_max_message_size(parent.max_message_size());
+        let quiet = parent.quiet_changes.load(Ordering::Acquire);
+        self.quiet_changes.store(quiet, Ordering::Release);
+        self.came_up();
     }
 
     // The association of a one-to-one socket is up.
@@ -321,9 +325,9 @@ impl SocketCore {
             }
         })?;
         let peeled = Self::from_association(peeled)?;
-        peeled.set_max_message_size(self.max_message_size());
-        // It has the subscriptions of the endpoint, and those of a one-to-one socket.
-        peeled.hear_of_the_end()?;
+        peeled.inherit(self);
+        // The sends to the association that wait have none on this socket any more
+        self.io.wake_senders();
         Ok(peeled)
     }
 
@@ -533,7 +537,8 @@ impl SocketCore {
             return Poll::Ready(Ok(0));
         }
         check_not_empty(messages)?;
-        self.poll_send_with(cx, || self.try_send_many(messages))
+        let (assoc_id, ..) = messages[0].parts();
+        self.poll_send_with(cx, assoc_id, || self.try_send_many(messages))
     }
 
     pub(crate) async fn send_many(&self, messages: &[impl Outgoing]) -> std::io::Result<usize> {
@@ -541,36 +546,26 @@ impl SocketCore {
             return Ok(0);
         }
         check_not_empty(messages)?;
-        self.send_with(|| self.try_send_many(messages)).await
+        let (assoc_id, ..) = messages[0].parts();
+        self.send_with(assoc_id, || self.try_send_many(messages))
+            .await
     }
 
-    // Calls `attempt`, which sends without waiting, until the socket takes the message: when
-    // the socket is writable, and at each change that `wake_senders` tells. The first wait
-    // begins with an attempt too, because the kernel does not tell the end of each
-    // association to a socket that is not writable.
-    async fn send_with<R>(&self, attempt: impl Fn() -> std::io::Result<R>) -> std::io::Result<R> {
+    // Calls `attempt`, which sends to `assoc_id` without waiting, until the socket takes the
+    // message.
+    async fn send_with<R>(
+        &self,
+        assoc_id: AssociationId,
+        attempt: impl Fn() -> std::io::Result<R>,
+    ) -> std::io::Result<R> {
         let attempt = || self.ends.send().map_or_else(&attempt, Err);
-        // Made before each attempt: what changes after the attempt is not missed
-        let mut changed = pin!(self.io.changed());
         // An abort is an error of the socket, which does not make it writable
         let interest = Interest::WRITABLE | Interest::ERROR;
         let mut sent = pin!(self.io.fd.async_io(interest, |_| attempt()));
-        let mut waits = false;
-        poll_fn(|cx| {
-            loop {
-                if let Poll::Ready(sent) = sent.as_mut().poll(cx) {
-                    return Poll::Ready(sent);
-                }
-                match changed.as_mut().poll(cx) {
-                    Poll::Ready(()) => changed.set(self.io.changed()),
-                    Poll::Pending if waits || self.io.is_writable(cx) => return Poll::Pending,
-                    Poll::Pending => {}
-                }
-                waits = true;
-                if let Some(sent) = unless_it_blocks(attempt()) {
-                    return Poll::Ready(sent);
-                }
-            }
+        let mut wait = Wait::default();
+        poll_fn(|cx| match sent.as_mut().poll(cx) {
+            Poll::Pending => self.poll_not_writable(cx, &mut wait, assoc_id, attempt),
+            sent => sent,
         })
         .await
     }
@@ -579,23 +574,57 @@ impl SocketCore {
     fn poll_send_with<R>(
         &self,
         cx: &mut Context<'_>,
+        assoc_id: AssociationId,
         attempt: impl Fn() -> std::io::Result<R>,
     ) -> Poll<std::io::Result<R>> {
         let attempt = || self.ends.send().map_or_else(&attempt, Err);
-        loop {
-            while let Poll::Ready(guard) = self.io.fd.poll_write_ready(cx) {
-                if let Ok(sent) = guard?.try_io(|_| attempt()) {
-                    return Poll::Ready(sent);
-                }
-            }
-            if self.io.is_writable(cx) {
-                return Poll::Pending;
-            }
-            ready!(self.polled_wait.poll(&self.io, cx));
-            if let Some(sent) = unless_it_blocks(attempt()) {
+        while let Poll::Ready(guard) = self.io.fd.poll_write_ready(cx) {
+            if let Ok(sent) = guard?.try_io(|_| attempt()) {
                 return Poll::Ready(sent);
             }
         }
+        self.poll_not_writable(cx, &mut lock(&self.polled_wait), assoc_id, attempt)
+    }
+
+    // The part of a send that waits while the socket is not writable. The caller has polled
+    // for it to be. Linux does not say that it is writable at the end of each association, so
+    // `attempt` is called when the wait begins and at each change that `Io` tells.
+    fn poll_not_writable<R>(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut Wait,
+        assoc_id: AssociationId,
+        attempt: impl Fn() -> std::io::Result<R>,
+    ) -> Poll<std::io::Result<R>> {
+        loop {
+            // The task has had its turn, or the socket has become writable: it is woken
+            if self.io.is_writable(cx) {
+                return Poll::Pending;
+            }
+            if self.style == SocketToAssociation::OneToMany {
+                self.io.watch_changes();
+            }
+            ready!(wait.poll(&self.io, cx));
+            if let Some(sent) = unless_it_blocks(attempt()) {
+                return Poll::Ready(sent);
+            }
+            // Linux says so when there is room alone
+            if self.is_shutting_down(assoc_id) {
+                return Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::EPIPE)));
+            }
+        }
+    }
+
+    fn is_shutting_down(&self, assoc_id: AssociationId) -> bool {
+        sys::sctp_get_status_internal(self.as_fd(), assoc_id).is_ok_and(|status| {
+            matches!(
+                status.state,
+                ConnState::ShutdownPending
+                    | ConnState::ShutdownSent
+                    | ConnState::ShutdownReceived
+                    | ConnState::ShutdownAckSent
+            )
+        })
     }
 
     // One batch of sends.
@@ -738,10 +767,13 @@ impl SocketCore {
         match &received {
             Ok(Some(NotificationOrData::Notification(notification))) => {
                 let quiet = self.quiet(notification);
-                if self.style == SocketToAssociation::OneToOne
-                    && let Some(end) = End::of_notification(notification)
-                {
-                    self.settle(|| end);
+                match End::of_notification(notification) {
+                    Some(end) if self.style == SocketToAssociation::OneToOne => {
+                        self.settle(|| end);
+                    }
+                    // The sends that wait to go to that association
+                    Some(_) => self.io.wake_senders(),
+                    None => {}
                 }
                 return (!quiet).then_some(received);
             }
@@ -840,6 +872,21 @@ impl SocketCore {
         sys::shutdown_internal(self.as_fd(), how)
     }
 
+    // Sends the peer of `assoc_id` no message but `flag`: `SCTP_EOF` shuts the association down,
+    // and `SCTP_ABORT` aborts it for `reason`.
+    pub(crate) fn send_control(
+        &self,
+        flag: u16,
+        assoc_id: AssociationId,
+        reason: &[u8],
+    ) -> std::io::Result<()> {
+        let info = SndInfoWire::control(flag, assoc_id);
+        sys::sctp_sendmsg_once(self.as_fd(), None, reason, info)?;
+        // The sends to the association that wait fail now
+        self.io.wake_senders();
+        Ok(())
+    }
+
     pub(crate) fn subscribe_events(&self, events: &[Event], on: bool) -> std::io::Result<()> {
         let changes = events.contains(&Event::Association);
         if on {
@@ -849,8 +896,8 @@ impl SocketCore {
             }
             return Ok(());
         }
-        // A one-to-one socket keeps its association changes, which are no longer passed on.
-        if !changes || self.style != SocketToAssociation::OneToOne {
+        // The association changes stay subscribed for the crate, and are no longer passed on.
+        if !changes {
             return sys::sctp_subscribe_events_internal(self.as_fd(), events, on);
         }
         self.quiet_changes.store(true, Ordering::Release);
@@ -872,7 +919,7 @@ impl SocketCore {
         options: SendOptions,
     ) -> std::io::Result<()> {
         check_not_empty(&[(payload, options)])?;
-        self.send_with(|| self.try_send(to, assoc_id, payload, options))
+        self.send_with(assoc_id, || self.try_send(to, assoc_id, payload, options))
             .await
     }
 
@@ -885,7 +932,9 @@ impl SocketCore {
         options: SendOptions,
     ) -> Poll<std::io::Result<()>> {
         check_not_empty(&[(payload, options)])?;
-        self.poll_send_with(cx, || self.try_send(to, assoc_id, payload, options))
+        self.poll_send_with(cx, assoc_id, || {
+            self.try_send(to, assoc_id, payload, options)
+        })
     }
 
     // One send.
