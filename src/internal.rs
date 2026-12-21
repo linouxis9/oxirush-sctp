@@ -255,7 +255,6 @@ impl SocketCore {
                     | ConnState::CookieWait
                     | ConnState::CookieEchoed,
                 ) => guard.clear_ready(),
-                Err(error) if error.raw_os_error() != Some(libc::EINVAL) => return Err(error),
                 // It is up, or it is gone without an error: it was up, and was shut down
                 Ok(_) | Err(_) => {
                     self.came_up();

@@ -47,23 +47,9 @@ exclude_re = [
     # end one by a number that is no error number: -1 or 1, EPERM, which ends no
     # association (`END_OF_STREAM`).
     'src/internal/ends\.rs:\d+:\d+: delete -$',
-    # The EINVAL of the status of an association whose connect failed is said as
-    # ECONNREFUSED: Linux sets SO_ERROR before it deletes such an association, and the
-    # loop reads SO_ERROR first, so only a failure between the two calls reaches it.
-    'src/internal\.rs:\d+:45: replace == with != in SocketCore::connect$',
     # A batch of reads interrupted by a signal: it does not wait, so no signal interrupts
     # it.
-    'src/internal\.rs:.*: replace match guard error\.kind\(\) == std::io::ErrorKind::Interrupted with false in SocketCore::receive_batch_once$',
-    # The loss of the association of a one-to-one socket, in an association change: the
-    # error that Linux gives the socket with it, which this arm reads, is what the next
-    # call reads in its place, and that call records the same end.
-    'src/internal\.rs:.*: delete match arm AssocChangeState::CommLost in SocketCore::note_received$',
-    # The notifications of a socket of one association other than its association changes,
-    # which the arm before this one takes: `quiet` keeps back association changes alone.
-    'src/internal\.rs:.*: replace match guard self\.quiet\(notification\) with false in SocketCore::note_received$',
-    # After the end, the socket is shut down for reading: a read gives what the kernel
-    # holds, InvalidData for a message past the limit, or the end, and no other error.
-    'src/internal\.rs:.*: replace match guard error\.kind\(\) == std::io::ErrorKind::InvalidData with true in SocketCore::after_the_end$',
+    'src/internal\.rs:.*: replace match guard error\.kind\(\) == std::io::ErrorKind::Interrupted with false in SocketCore::read_batch$',
     # A single message has no next to bundle with: the mutant reads the send buffer, and
     # sends it alike.
     'src/internal\.rs:\d+:39: replace > with >= in SocketCore::send_flagged$',
