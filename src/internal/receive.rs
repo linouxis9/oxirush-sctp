@@ -877,8 +877,8 @@ mod tests {
         }
     }
 
-    /// In a batch of reads, a part that does not continue the message in parts drops it,
-    /// whose delivery was given up, and the parts of the next message are assembled.
+    /// In a batch of reads, a part that does not continue the message in parts drops that
+    /// message, which Linux gave up. The parts of the next message are assembled.
     #[test]
     fn a_batch_drops_a_message_that_the_next_part_does_not_continue() {
         let part = |octets: &'static [u8], end_of_record, assoc_id| {

@@ -60,10 +60,11 @@ oxirush-sctp = "0.2"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
-The crate needs Linux 5.0 and Rust 1.88, or later. It has no Cargo feature.
+The crate needs Linux 5.0 (5.5 for `Event::SendFailure`), Rust 1.88 and Tokio
+1.36, or later. It has no Cargo feature.
 
-The protocol runs in the kernel. Load it with `sudo modprobe sctp`: without
-it, `Socket::new_v4` fails with "Protocol not supported".
+The protocol runs in the kernel. If `Socket::new_v4` fails with "Protocol not
+supported", load it with `sudo modprobe sctp`.
 
 ## Which type to use
 
@@ -420,7 +421,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - No SCTP authentication, partial reliability or stream reconfiguration.
 - The associations of a `OneToManyEndpoint` share its buffers, so one slow
   peer can block the others. The kernel settings `net.sctp.rcvbuf_policy=1` and
-  `net.sctp.sndbuf_policy=1` give each association its own space.
+  `net.sctp.sndbuf_policy=1` give each association its own space. Set them
+  before creating the socket.
 - An endpoint that sends to many associations is slower: a message takes 34 µs
   of CPU with 100 associations, and 11 µs with one.
   `net.sctp.sndbuf_policy=1` avoids this too.
@@ -469,8 +471,8 @@ sudo modprobe sctp
 cargo test
 ```
 
-The tests use the loopback interface. CI also fuzzes the code that reads what
-the kernel returns.
+The tests use the loopback interface. CI fuzzes the code that reads what the
+kernel returns.
 
 ## Contributing
 
@@ -489,7 +491,6 @@ a vulnerability, see [SECURITY.md](SECURITY.md).
 - [oxirush-s1ap](https://github.com/linouxis9/oxirush-s1ap): S1AP, between an eNB and an MME.
 - [oxirush-gtp-u](https://github.com/linouxis9/oxirush-gtp-u): GTP-U tunnels and a test UPF.
 - [oxirush-pfcp](https://github.com/linouxis9/oxirush-pfcp): PFCP, between an SMF and a UPF.
-- [oxirush-sctp](https://github.com/linouxis9/oxirush-sctp): SCTP sockets for NGAP and S1AP.
 
 ## License
 

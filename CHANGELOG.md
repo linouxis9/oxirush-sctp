@@ -4,42 +4,55 @@
 
 ### Fixed
 
-- `send` returns `BrokenPipe` at once after `shutdown(Write)` or `shutdown(Both)`. With a full
-  send buffer it waited for the peer, or blocked the thread of the runtime.
-- After an abort, or after the loss of the peer, every task gets the error. When several tasks used
-  the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
-- `recv_many` and the `Reader` of a driver return the messages that came before an abort. They
-  returned the error first, and a loop that ended there lost the messages.
-- `connect` succeeds if the peer ends the association at once, and `recv` returns what the peer sent
-  before. `connect` failed with `ConnectionRefused` or `ConnectionReset`, and the messages were lost.
-- `recv` on a socket that `ConnectedSocket::try_from` made returns the end of an association that had
-  ended before. It could wait for ever.
+Messages that were lost:
+
 - `close` returns when the peer has received everything. If the peer had shut down first, `close`
-  returned at once, and the last messages could be lost.
-- `close` goes on after an unread message that is too long. It failed with `InvalidData`.
-- `shutdown` and `close` work on a socket that `peeloff` returned. The peer learned nothing of a
-  `shutdown`, and `close` always failed with `TimedOut`.
-- `send` returns the end of an association that ended before it was accepted. It waited for ever.
-- A `send` on an endpoint that waits for room returns `BrokenPipe` when its association ends. It
-  could wait for ever.
+  returned `Ok` at once, and the peer could miss the last messages. With 0.2.0, call
+  `shutdown(Write)` instead, and drop the socket once `status` fails.
+- `recv_many` and the `Reader` of a driver return the messages that came before an abort, then its
+  error. They returned the error first. With 0.2.0, call `recv_many` again after an error, until it
+  returns the error a second time. The `Reader` loses the messages.
+- `connect` succeeds if the peer ends the association at once, and `recv` returns what the peer sent.
+  `connect` failed with `ConnectionRefused` or `ConnectionReset`.
+- `send` of a driver's `Writer` returns `Closed` if the writer stops meanwhile. It could return `Ok`
+  for a message that was neither sent nor counted in `Overload::failed`.
+
+Calls that waited for ever, or for too long:
+
+- `send` returns `BrokenPipe` at once after `shutdown(Write)` or `shutdown(Both)`. With a full send
+  buffer it waited for the peer to read, and `shutdown(Both)` made it use CPU time. With 0.2.0, do
+  not call `shutdown` while a `send` waits, nor `send` after `shutdown`.
 - `send` returns `BrokenPipe` at once while the association shuts down. With a full send buffer it
   waited for the peer.
-- `DriverConfig::ceiling` is compared with the time that each message waited. The time was rounded
-  up to a power of two first, so 66 ms counted as more than 100 ms.
-- `send` of a driver's `Writer` returns `Closed` when the writer stops meanwhile. It could return
-  `Ok` for a message that was neither sent nor counted in `Overload::failed`.
-- A loop of `send`, `recv`, `recv_many` or `accept` lets the other tasks of its thread run.
-- Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of
-  them could wait forever.
+- `send` on an endpoint returns `BrokenPipe` when its association ends. If the send buffer was full,
+  it waited for ever, and so did the sends to other peers. With 0.2.0, subscribe to
+  `Event::Association`.
+- `send` fails if the association ended before `accept` returned its socket. It waited for ever.
+- `recv` returns `None` on a socket that `ConnectedSocket::try_from` made after this side had shut the
+  association down. It could wait for ever.
+- `shutdown` and `close` work on a socket that `peeloff` returned. The peer learned nothing of a
+  `shutdown`, and `close` always failed with `TimedOut`.
+- Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of them
+  could wait for ever. With 0.2.0, use one task for each kind of call.
+- A loop of `recv` lets the other tasks of its thread run while messages arrive.
+
+Wrong results:
+
+- After an abort, or the loss of the peer, every task gets its error. With several tasks on one
+  socket, some could get `None` or `BrokenPipe`, as after a shutdown.
 - `send` returns `BrokenPipe` while the association shuts down. It could return the error 108
   (`ESHUTDOWN`), and `recv` then returned that error, not `None`.
+- `close` skips an unread message that is too long. It failed with `InvalidData`.
+- A driver compares `DriverConfig::ceiling` with the time that each message waited. It rounded the
+  time up to a power of two first, so 66 ms counted as more than 100 ms.
 
 ### Changed
 
 - The crate needs Tokio 1.36.
-- The README and the documentation are shorter.
-- The texts of the errors have one form: what was expected, then what was found.
-  Their kinds do not change.
+- `close` can take longer than before: it waits for the peer, up to its deadline.
+- An endpoint uses a second file descriptor once a `send` had to wait for room.
+- The texts of the errors have one form: what was expected, then what was found. Their kinds do not
+  change.
 
 ## 0.2.0 - 2026-11-08
 

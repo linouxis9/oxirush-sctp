@@ -6,8 +6,8 @@ use crate::types::internal::SndInfoWire;
 use os_socketaddr::OsSocketAddr;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
-/// The size of the send buffer of a socket and what of it is free, in octets as the kernel
-/// counts them, which is more than the octets of the messages: `SO_MEMINFO`.
+/// The size of the send buffer of a socket and what of it is free (`SO_MEMINFO`). The kernel
+/// counts more octets than the messages have.
 pub(crate) fn send_buffer(fd: BorrowedFd<'_>) -> std::io::Result<(usize, usize)> {
     use crate::consts::{SK_MEMINFO_SNDBUF, SK_MEMINFO_VARS, SK_MEMINFO_WMEM_QUEUED};
     // Safety: any octets are a valid array of integers.

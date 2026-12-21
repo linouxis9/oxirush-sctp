@@ -5,7 +5,8 @@
 //! others. Each message has a *payload protocol identifier* (PPID), a number that says what it
 //! contains. For example, 60 is NGAP.
 //!
-//! The protocol runs in the Linux kernel. Load it with `sudo modprobe sctp`.
+//! The protocol runs in the Linux kernel. Many systems load it by themselves. If
+//! [`Socket::new_v4`] fails with "Protocol not supported", run `sudo modprobe sctp`.
 //!
 //! # Examples
 //!
@@ -76,14 +77,15 @@
 //!
 //! # The end of an association
 //!
-//! On a [`ConnectedSocket`], every call after the end returns the same result:
+//! On a [`ConnectedSocket`], `recv` first returns the messages that had arrived. Then every call
+//! returns the same result:
 //!
 //! | What happened | `recv` | `send` |
 //! |---------------|--------|--------|
-//! | The peer closed or shut down | the last messages, then `None` | `BrokenPipe` |
+//! | The peer closed or shut down | `None` | `BrokenPipe` |
 //! | The peer aborted | `ConnectionReset` | `ConnectionReset` |
 //! | The peer no longer answers | `TimedOut` | `TimedOut` |
-//! | You called `shutdown(Shutdown::Write)` | the last messages, then `None` | `BrokenPipe` |
+//! | You called `shutdown(Shutdown::Write)` | the last messages of the peer, then `None` | `BrokenPipe` |
 //! | You called `shutdown(Shutdown::Read)` | `None` | still works |
 //! | You called `shutdown(Shutdown::Both)` | `None` | `BrokenPipe` |
 //!
@@ -137,7 +139,6 @@
 //! - [oxirush-s1ap](https://docs.rs/oxirush-s1ap): S1AP, between an eNB and an MME.
 //! - [oxirush-gtp-u](https://docs.rs/oxirush-gtp-u): GTP-U tunnels and a test UPF.
 //! - [oxirush-pfcp](https://docs.rs/oxirush-pfcp): PFCP, between an SMF and a UPF.
-//! - [oxirush-sctp](https://docs.rs/oxirush-sctp): SCTP sockets for NGAP and S1AP.
 #![warn(missing_docs)]
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

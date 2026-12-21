@@ -20,6 +20,9 @@ use std::task::{Context, Poll};
 /// The associations share the buffers of the socket, so one slow peer can block the others. With a
 /// [`Listener`][crate::Listener], each association has its own buffers.
 ///
+/// Call [`recv`][Self::recv] in a loop even if you only send. What arrives stays in the receive buffer
+/// until you read it, and a full buffer blocks every association.
+///
 /// # Examples
 ///
 /// ```
@@ -77,7 +80,8 @@ impl OneToManyEndpoint {
 
     /// Receives the next message or notification of any association.
     ///
-    /// A message is always whole. If you drop the future, no message is lost.
+    /// A message is always whole. If you drop the future, no message is lost. Several tasks can call
+    /// this at the same time.
     ///
     /// # Errors
     ///
@@ -126,13 +130,13 @@ impl OneToManyEndpoint {
     /// Sends a message on the association `assoc_id`.
     ///
     /// It waits while the send buffer is full. If you drop the future before it completes, nothing is
-    /// sent.
+    /// sent. Several tasks can call this at the same time.
     ///
     /// # Errors
     ///
     /// - `InvalidInput`: the payload is empty, the association does not have the stream, or the message
     ///   is longer than the send buffer.
-    /// - `BrokenPipe`: the endpoint does not have the association.
+    /// - `BrokenPipe`: the endpoint does not have the association, or the association shuts down.
     pub async fn send(
         &self,
         assoc_id: AssociationId,
@@ -144,11 +148,14 @@ impl OneToManyEndpoint {
 
     /// Sends a message to an address.
     ///
-    /// If the endpoint has no association with this address, the kernel starts one.
+    /// If the endpoint has no association with this address, the kernel starts one. If the peer does not
+    /// answer, the message is lost, and this returns no error. Several tasks can call this at the same
+    /// time.
     ///
     /// # Errors
     ///
-    /// `InvalidInput`: the payload is empty, or the message is longer than the send buffer.
+    /// `InvalidInput`: the payload is empty, the association does not have the stream, the message is
+    /// longer than the send buffer, or the address is IPv6 and the socket is IPv4.
     pub async fn send_to(
         &self,
         address: SocketAddr,
@@ -192,6 +199,10 @@ impl OneToManyEndpoint {
     ///
     /// This does not wait. Subscribe to [`Event::Association`][crate::Event::Association] to learn when
     /// the association has ended.
+    ///
+    /// # Errors
+    ///
+    /// `BrokenPipe`: the endpoint does not have the association.
     pub fn shutdown(&self, assoc_id: AssociationId) -> std::io::Result<()> {
         self.core
             .send_control(crate::consts::SCTP_EOF, assoc_id, &[])
@@ -201,6 +212,10 @@ impl OneToManyEndpoint {
     ///
     /// The peer gets `reason` in its notification
     /// ([`AssociationChange::info`][crate::AssociationChange]).
+    ///
+    /// # Errors
+    ///
+    /// `BrokenPipe`: the endpoint does not have the association.
     pub fn abort(&self, assoc_id: AssociationId, reason: &[u8]) -> std::io::Result<()> {
         self.core
             .send_control(crate::consts::SCTP_ABORT, assoc_id, reason)
@@ -252,9 +267,10 @@ impl OneToManyEndpoint {
         sys::local_addr(self.as_fd())
     }
 
-    /// Adds local addresses to the endpoint and its associations, or removes them.
+    /// Adds local addresses to the endpoint, or removes them.
     ///
-    /// The peers learn of the change only if the kernel allows it (`net.sctp.addip_enable`).
+    /// Later associations use the new addresses. One that is up changes only if the kernel setting
+    /// `net.sctp.addip_enable` is 1 on both sides. The default is 0.
     pub fn bindx(&self, addrs: &[SocketAddr], flags: BindxFlags) -> std::io::Result<()> {
         sys::sctp_bindx_internal(self.as_fd(), addrs, flags)
     }

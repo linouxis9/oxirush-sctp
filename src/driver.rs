@@ -65,6 +65,10 @@
 //! - The association has ended.
 //!
 //! [`Overload::failed`] counts the dropped messages.
+//!
+//! The socket is closed when you have dropped the [`Reader`] and every writer. If it has unread
+//! messages, Linux aborts the association, and messages that were sent can be lost. To avoid this,
+//! keep the reader until the peer has closed.
 
 use crate::{AssociationId, ConnectedSocket, NotificationOrData, OneToManyEndpoint, SendOptions};
 use std::collections::{HashMap, VecDeque};
@@ -1109,8 +1113,8 @@ mod tests {
         Duration::from_micros(sojourn)
     }
 
-    /// The percentiles of an interval are the upper ends of the powers of two of microseconds
-    /// that hold them, from a sojourn under a microsecond to one past the last power.
+    /// A percentile of an interval is rounded up to a power of two of microseconds. The first
+    /// holds a sojourn under a microsecond, and the last each one past it.
     #[test]
     fn an_interval_has_the_percentiles_of_its_sojourns() {
         let mut interval = Interval::new(Instant::now(), CEILING);

@@ -131,11 +131,11 @@ impl Socket {
 
     /// Starts to listen, and returns the listener.
     ///
-    /// `backlog` is the number of associations that can wait to be accepted.
+    /// `backlog` is the number of associations that can wait to be accepted. It must be at least 1.
     ///
     /// # Errors
     ///
-    /// - `InvalidInput`: the socket is one-to-many. Use [`into_endpoint`][Self::into_endpoint].
+    /// - `InvalidInput`: `backlog` is 0, or the socket is one-to-many. Use [`into_endpoint`][Self::into_endpoint].
     /// - Any error of the kernel, such as `AddrInUse`.
     pub fn listen(self, backlog: i32) -> std::io::Result<Listener> {
         self.core
@@ -146,12 +146,12 @@ impl Socket {
 
     /// Turns a one-to-many socket into an endpoint.
     ///
-    /// The endpoint accepts associations, and can start others. `backlog` is the number of associations
-    /// that can wait to be accepted.
+    /// The endpoint accepts associations, and can start others. `backlog` must be at least 1. It does
+    /// not limit the number of associations.
     ///
     /// # Errors
     ///
-    /// - `InvalidInput`: the socket is one-to-one. Use [`listen`][Self::listen] or
+    /// - `InvalidInput`: `backlog` is 0, or the socket is one-to-one. Use [`listen`][Self::listen] or
     ///   [`connect`][Self::connect].
     /// - Any error of the kernel, such as `AddrInUse`.
     ///

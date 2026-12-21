@@ -244,7 +244,7 @@ impl PeerAddressParams {
     }
 }
 
-/// The number of streams that a new association asks for, and how often a connection is tried.
+/// The number of streams that a new association asks for, and how many times a connection is tried.
 ///
 /// When you set them, 0 leaves the current value.
 ///
@@ -265,7 +265,7 @@ pub struct InitParams {
     /// The maximum number of streams that the peer can send on.
     pub inbound_streams: u16,
 
-    /// How many times the connection request (INIT) is sent.
+    /// How many times the connection request (INIT) is sent again. Linux does it 8 times by default.
     pub max_attempts: u16,
 
     /// The maximum time between two connection requests, in milliseconds.
@@ -355,7 +355,7 @@ pub struct AssociationParams {
 pub struct AssociationStats {
     /// The ID of the association.
     pub assoc_id: AssociationId,
-    /// The highest retransmission timeout, in milliseconds.
+    /// The highest retransmission timeout since the last call, in milliseconds.
     pub max_rto: u64,
     /// The number of chunks that were retransmitted.
     pub rtx_chunks: u64,
@@ -384,7 +384,7 @@ pub struct SackInfo {
     /// ignores it.
     pub assoc_id: AssociationId,
 
-    /// The maximum time that an acknowledgement waits, in milliseconds.
+    /// The maximum time that an acknowledgement waits, in milliseconds. It is 500 at most.
     pub delay: u32,
 
     /// The number of packets after which an acknowledgement is sent at once. With 1, no acknowledgement
@@ -428,7 +428,7 @@ pub struct SackInfo {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Notification {
-    /// An association started or ended. Event: [`Event::Association`].
+    /// An association started, restarted or ended. Event: [`Event::Association`].
     AssociationChange(AssociationChange),
 
     /// The peer shuts the association down. Event: [`Event::Shutdown`].
@@ -437,7 +437,7 @@ pub enum Notification {
     /// A path to the peer changed state. Event: [`Event::Address`].
     PeerAddressChange(PeerAddressChange),
 
-    /// A message was not delivered. Event: [`Event::SendFailure`].
+    /// A message, or a part of one, was not delivered. Event: [`Event::SendFailure`].
     SendFailure(SendFailure),
 
     /// The peer reports an error. Event: [`Event::PeerError`].
@@ -513,7 +513,8 @@ pub enum PeerAddressState {
     /// The peer answered at this address for the first time.
     Confirmed,
 
-    /// The path may have failed.
+    /// The path may have failed. Linux reports it from 5.5 on, and only if the kernel setting
+    /// `net.sctp.pf_expose` is 2. The default is 0.
     PotentiallyFailed,
 
     /// A state that this crate does not know, with its number in the kernel.
@@ -555,7 +556,10 @@ pub struct PeerAddressChange {
     pub assoc_id: AssociationId,
 }
 
-/// A message that was not delivered.
+/// A message, or a part of a long one, that was not delivered.
+///
+/// A long message is sent in several chunks. Each chunk that was not delivered has its own
+/// notification.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendFailure {
@@ -579,7 +583,7 @@ pub struct SendFailure {
     /// The ID of the association. It can be 0 if the association never started.
     pub assoc_id: AssociationId,
 
-    /// The content of the message.
+    /// The content of the message, or of its part.
     pub payload: Vec<u8>,
 }
 
@@ -634,14 +638,14 @@ pub struct PartialDelivery {
     /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// The stream of the message.
+    /// The stream of the message. Linux gives 0, unless message interleaving is on.
     pub stream: u32,
 
-    /// The stream sequence number of the message.
+    /// The stream sequence number of the message. Linux gives 0, unless message interleaving is on.
     pub sequence: u32,
 }
 
-/// An association started or ended.
+/// An association started, restarted or ended.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AssociationChange {
@@ -691,7 +695,7 @@ pub struct Shutdown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
-    /// An association started or ended: [`Notification::AssociationChange`].
+    /// An association started, restarted or ended: [`Notification::AssociationChange`].
     Association = 0x8001,
 
     /// A path to the peer changed state: [`Notification::PeerAddressChange`].
@@ -709,7 +713,8 @@ pub enum Event {
     /// Everything was sent and acknowledged: [`Notification::SenderDry`].
     SenderDry = 0x8009,
 
-    /// A message was not delivered: [`Notification::SendFailure`].
+    /// A message, or a part of one, was not delivered: [`Notification::SendFailure`]. It needs Linux
+    /// 5.5.
     SendFailure = 0x800d,
 }
 
@@ -876,7 +881,7 @@ pub struct ConnStatus {
     /// The number of data chunks sent and not yet acknowledged.
     pub unacked_data: u16,
 
-    /// The number of data chunks received and not yet read.
+    /// The number of data chunks that are missing: a later one has arrived.
     pub pending_data: u16,
 
     /// The number of streams that the peer can send on.

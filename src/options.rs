@@ -78,7 +78,7 @@ impl SocketOptions<'_> {
         self.core.subscribe_events(events, false)
     }
 
-    /// Sets the number of streams, and how often a connection is tried.
+    /// Sets the number of streams, and how many times a connection is tried.
     ///
     /// It applies to associations that start after this call. A value of 0 leaves the current value.
     ///
@@ -366,8 +366,8 @@ impl SocketOptions<'_> {
 
     /// Sets the retransmission limit of an association and the lifetime of its cookie.
     ///
-    /// A value of 0 leaves the current value. Linux refuses a limit above the sum of the limits of the
-    /// paths ([`PeerAddressParams::path_max_retrans`]).
+    /// A value of 0 leaves the current value. If the peer has several addresses, Linux refuses a limit
+    /// above the sum of the limits of the paths ([`PeerAddressParams::path_max_retrans`]).
     pub fn set_association_params(&self, params: AssociationParams) -> std::io::Result<()> {
         // The numbers that Linux only reports are zero: it leaves them as they are
         let wire = AssocParamsWire {

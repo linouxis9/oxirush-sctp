@@ -69,8 +69,8 @@ impl std::fmt::Debug for ConnectedSocket {
 
 /// Takes a descriptor of a connected one-to-one SCTP socket. It must be nonblocking.
 ///
-/// It fails with `InvalidInput` for another type of socket, such as one that was peeled off a
-/// one-to-many socket. The descriptor is then closed.
+/// It fails for another type of socket, such as one that was peeled off a one-to-many socket. The
+/// descriptor is then closed.
 impl TryFrom<OwnedFd> for ConnectedSocket {
     type Error = std::io::Error;
 
@@ -97,8 +97,8 @@ impl ConnectedSocket {
     /// | `how` | Effect |
     /// |-------|--------|
     /// | `Write` | What you sent is delivered. [`recv`][Self::recv] returns the last messages of the peer, then `None` |
-    /// | `Read` | `recv` returns `None`. You can still send |
-    /// | `Both` | Both of the above: `recv` returns `None` at once |
+    /// | `Read` | `recv` returns the messages that had arrived, then `None`. Later messages of the peer are lost. You can still send |
+    /// | `Both` | Both of the above |
     ///
     /// SCTP has no half-closed state: after `Write`, the peer cannot go on sending.
     pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
@@ -113,9 +113,10 @@ impl ConnectedSocket {
         sys::local_addr(self.as_fd())
     }
 
-    /// Adds local addresses to the association, or removes them.
+    /// Adds local addresses to the socket, or removes them.
     ///
-    /// The peer learns of the change only if the kernel allows it (`net.sctp.addip_enable`).
+    /// The association changes only if the kernel setting `net.sctp.addip_enable` is 1 on both sides.
+    /// The default is 0.
     pub fn bindx(&self, addrs: &[SocketAddr], flags: BindxFlags) -> std::io::Result<()> {
         sys::sctp_bindx_internal(self.as_fd(), addrs, flags)
     }
@@ -125,7 +126,7 @@ impl ConnectedSocket {
         sys::sctp_getpaddrs_internal(self.as_fd(), 0)
     }
 
-    /// Returns the local addresses of the association.
+    /// Returns the local addresses of the socket.
     pub fn local_addrs(&self) -> std::io::Result<Vec<SocketAddr>> {
         sys::sctp_getladdrs_internal(self.as_fd(), 0)
     }
@@ -178,6 +179,7 @@ impl ConnectedSocket {
     ///   [`max_message_size`][SocketOptions::max_message_size], and was discarded. The next call
     ///   returns the next message.
     /// - `ConnectionReset`: the peer aborted the association.
+    /// - `ConnectionAborted`: Linux aborted the association, because the peer broke the protocol.
     /// - `TimedOut`: the peer no longer answers.
     ///
     /// # Examples
@@ -247,6 +249,7 @@ impl ConnectedSocket {
     ///   is longer than the send buffer.
     /// - `BrokenPipe`: the association was shut down.
     /// - `ConnectionReset`: the peer aborted the association.
+    /// - `ConnectionAborted`: Linux aborted the association, because the peer broke the protocol.
     /// - `TimedOut`: the peer no longer answers.
     ///
     /// # Examples
