@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of
+  them could wait forever.
+- `send` returns `BrokenPipe` while the association shuts down. It could return the error 108
+  (`ESHUTDOWN`), and `recv` then returned that error, not `None`.
+
 ### Changed
 
 - The test of a message longer than 4 MiB is skipped, with a message, where Linux

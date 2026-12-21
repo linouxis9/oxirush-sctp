@@ -9,7 +9,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
-use tokio::io::{Interest, unix::AsyncFd};
+use tokio::io::Interest;
+use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 
 #[cfg(fuzzing)]
 pub(crate) mod fuzzing;
@@ -82,6 +83,17 @@ impl Outgoing for (AssociationId, &[u8], SendOptions) {
     fn parts(&self) -> (AssociationId, &[u8], SendOptions) {
         *self
     }
+}
+
+// SCTP has no empty message, and Linux answers a bare `EINVAL`.
+fn check_not_empty(messages: &[impl Outgoing]) -> std::io::Result<()> {
+    if messages.iter().any(|message| message.parts().1.is_empty()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a message has one octet at least: SCTP has no empty message",
+        ));
+    }
+    Ok(())
 }
 
 // What one batch of reads gave.
@@ -244,8 +256,18 @@ impl SocketCore {
         }
     }
 
+    // The async calls wait with `ready`, not with their `poll_` twin in a `poll_fn`: the
+    // readiness that a poll waits for keeps one waker, and of two tasks that wait at once one
+    // would never wake.
     pub(crate) async fn accept(&self) -> std::io::Result<(Self, SocketAddr)> {
-        std::future::poll_fn(|cx| self.poll_accept(cx)).await
+        self.require_style(SocketToAssociation::OneToOne, "accept")?;
+        loop {
+            let mut guard = self.fd.ready(Interest::READABLE).await?;
+            if let Ok(accepted) = guard.try_io(|inner| sys::accept_once(inner.as_fd())) {
+                let (fd, address) = accepted?;
+                return Ok((self.accepted(fd)?, address));
+            }
+        }
     }
 
     pub(crate) fn poll_accept(
@@ -309,9 +331,7 @@ impl SocketCore {
     }
 
     // The next message or notification. `None` is the end of an association that was shut
-    // down, which a one-to-one socket alone has. Not `poll_recv` in a `poll_fn`: the
-    // readiness that a poll waits for keeps one waker, and of two tasks that receive at once
-    // one would never wake; `ready` wakes each task that waits.
+    // down, which a one-to-one socket alone has.
     pub(crate) async fn recv(&self) -> std::io::Result<Option<NotificationOrData>> {
         if let Some(error) = self.take_pending() {
             return Err(error);
@@ -402,27 +422,11 @@ impl SocketCore {
         }
         loop {
             if let Some(end) = self.end() {
-                return Poll::Ready(self.after_the_end(end).map(|received| match received {
-                    Some(received) => {
-                        out.push(received);
-                        1
-                    }
-                    None => 0,
-                }));
+                return Poll::Ready(self.after_the_end_many(end, out));
             }
             let mut guard = ready!(self.fd.poll_read_ready(cx))?;
-            if self.end().is_some() {
-                continue;
-            }
-            match guard.try_io(|inner| self.receive_batch_once(inner.as_fd(), out, limit)) {
-                Ok(Ok(Batch::Parts)) | Err(_) => {}
-                Ok(Ok(Batch::Delivered(count))) => return Poll::Ready(Ok(count)),
-                Ok(Ok(Batch::End)) => return Poll::Ready(Ok(0)),
-                Ok(Err(error)) => {
-                    if let Some(result) = self.note_received(Err(error)) {
-                        return Poll::Ready(result.map(|_| 0));
-                    }
-                }
+            if let Some(result) = self.try_recv_many(&mut guard, out, limit) {
+                return Poll::Ready(result);
             }
         }
     }
@@ -432,7 +436,54 @@ impl SocketCore {
         out: &mut Vec<NotificationOrData>,
         limit: usize,
     ) -> std::io::Result<usize> {
-        std::future::poll_fn(|cx| self.poll_recv_many(cx, out, limit)).await
+        if limit == 0 {
+            return Ok(0);
+        }
+        if let Some(error) = self.take_pending() {
+            return Err(error);
+        }
+        loop {
+            if let Some(end) = self.end() {
+                return self.after_the_end_many(end, out);
+            }
+            let mut guard = self.fd.ready(Interest::READABLE | Interest::ERROR).await?;
+            if let Some(result) = self.try_recv_many(&mut guard, out, limit) {
+                return result;
+            }
+        }
+    }
+
+    // One batch of reads once the socket is readable. `None` when there is nothing to return
+    // yet, or another task has seen the end.
+    fn try_recv_many(
+        &self,
+        guard: &mut AsyncFdReadyGuard<'_, OwnedFd>,
+        out: &mut Vec<NotificationOrData>,
+        limit: usize,
+    ) -> Option<std::io::Result<usize>> {
+        if self.end().is_some() {
+            return None;
+        }
+        match guard.try_io(|inner| self.receive_batch_once(inner.as_fd(), out, limit)) {
+            Ok(Ok(Batch::Parts)) | Err(_) => None,
+            Ok(Ok(Batch::Delivered(count))) => Some(Ok(count)),
+            Ok(Ok(Batch::End)) => Some(Ok(0)),
+            Ok(Err(error)) => self
+                .note_received(Err(error))
+                .map(|result| result.map(|_| 0)),
+        }
+    }
+
+    // `after_the_end` for a batch, which has one item at most.
+    fn after_the_end_many(
+        &self,
+        end: std::io::Result<()>,
+        out: &mut Vec<NotificationOrData>,
+    ) -> std::io::Result<usize> {
+        let received = self.after_the_end(end)?;
+        let count = usize::from(received.is_some());
+        out.extend(received);
+        Ok(count)
     }
 
     // One batch of reads, without waiting, its parts assembled. `WouldBlock` when the kernel
@@ -514,47 +565,82 @@ impl SocketCore {
         cx: &mut Context<'_>,
         messages: &[impl Outgoing],
     ) -> Poll<std::io::Result<usize>> {
-        let Some((assoc_id, first, options)) = messages.first().map(Outgoing::parts) else {
+        if messages.is_empty() {
             return Poll::Ready(Ok(0));
-        };
-        if messages.iter().any(|message| message.parts().1.is_empty()) {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "a message has one octet at least: SCTP has no empty message",
-            )));
         }
+        check_not_empty(messages)?;
         loop {
-            if let Some(end) = self.end() {
-                return Poll::Ready(Err(end
-                    .err()
-                    .unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE))));
+            if let Some(error) = self.send_end() {
+                return Poll::Ready(Err(error));
             }
             let mut guard = ready!(self.fd.poll_write_ready(cx))?;
-            let sent = guard.try_io(|inner| self.send_batch_once(inner.as_fd(), messages));
-            match sent {
-                Ok(Ok(count)) => return Poll::Ready(Ok(count)),
-                Ok(Err(error)) => {
-                    self.note_error(&error);
-                    if let Some(end) = self.end() {
-                        return Poll::Ready(Err(end
-                            .err()
-                            .unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE))));
-                    }
-                    if let Some(stream) = self.stream_out_of_range(&error, assoc_id, options) {
-                        return Poll::Ready(Err(stream));
-                    }
-                    if error.raw_os_error() == Some(libc::EMSGSIZE) {
-                        return Poll::Ready(Err(self.too_long(first.len())));
-                    }
-                    return Poll::Ready(Err(error));
-                }
-                Err(_) => {}
+            if let Some(result) = self.try_send_many(&mut guard, messages) {
+                return Poll::Ready(result);
             }
         }
     }
 
     pub(crate) async fn send_many(&self, messages: &[impl Outgoing]) -> std::io::Result<usize> {
-        std::future::poll_fn(|cx| self.poll_send_many(cx, messages)).await
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        check_not_empty(messages)?;
+        loop {
+            if let Some(error) = self.send_end() {
+                return Err(error);
+            }
+            let mut guard = self.fd.writable().await?;
+            if let Some(result) = self.try_send_many(&mut guard, messages) {
+                return result;
+            }
+        }
+    }
+
+    // One batch of sends once the socket is writable. `None` when it takes nothing yet.
+    fn try_send_many(
+        &self,
+        guard: &mut AsyncFdReadyGuard<'_, OwnedFd>,
+        messages: &[impl Outgoing],
+    ) -> Option<std::io::Result<usize>> {
+        let sent = guard
+            .try_io(|inner| self.send_batch_once(inner.as_fd(), messages))
+            .ok()?;
+        let (assoc_id, first, options) = messages[0].parts();
+        Some(sent.map_err(|error| self.send_error(error, assoc_id, first.len(), options)))
+    }
+
+    // What a send returns once the association has ended, at each call: the error of one that
+    // was aborted or lost, and a broken pipe for one that was shut down.
+    fn send_end(&self) -> Option<std::io::Error> {
+        let end = self.end()?;
+        Some(
+            end.err()
+                .unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE)),
+        )
+    }
+
+    // The error of a send of `octets` octets. This call may be the one that Linux tells of the
+    // end.
+    fn send_error(
+        &self,
+        error: std::io::Error,
+        assoc_id: AssociationId,
+        octets: usize,
+        options: SendOptions,
+    ) -> std::io::Error {
+        self.note_error(&error);
+        if let Some(end) = self.send_end() {
+            return end;
+        }
+        if let Some(stream) = self.stream_out_of_range(&error, assoc_id, options) {
+            return stream;
+        }
+        match error.raw_os_error() {
+            Some(libc::EMSGSIZE) => self.too_long(octets),
+            // The association is shutting down: a send a moment later gives `EPIPE`.
+            Some(libc::ESHUTDOWN) => std::io::Error::from_raw_os_error(libc::EPIPE),
+            _ => error,
+        }
     }
 
     // One prefix of `messages` sent without waiting, in runs of one flag each: `WouldBlock`
@@ -757,12 +843,11 @@ impl SocketCore {
         let gone = sys::sctp_get_status_internal(self.as_fd(), 0)
             .is_err_and(|status| status.raw_os_error() == Some(libc::EINVAL));
         if let (Some(number), true) = (error.raw_os_error(), gone) {
-            // A broken pipe is what a send gets of an association that was shut down:
-            // one that was aborted or lost gives its own error first
-            self.set_end(if number == libc::EPIPE {
-                SHUT_DOWN
-            } else {
-                number
+            // What a send gets of an association that was shut down, or that is shutting
+            // down: one that was aborted or lost gives its own error first
+            self.set_end(match number {
+                libc::EPIPE | libc::ESHUTDOWN => SHUT_DOWN,
+                number => number,
             });
         }
     }
@@ -821,7 +906,16 @@ impl SocketCore {
         payload: &[u8],
         options: SendOptions,
     ) -> std::io::Result<()> {
-        std::future::poll_fn(|cx| self.poll_send(cx, to, assoc_id, payload, options)).await
+        check_not_empty(&[(payload, options)])?;
+        loop {
+            if let Some(error) = self.send_end() {
+                return Err(error);
+            }
+            let mut guard = self.fd.writable().await?;
+            if let Some(result) = self.try_send(&mut guard, to, assoc_id, payload, options) {
+                return result;
+            }
+        }
     }
 
     pub(crate) fn poll_send(
@@ -832,45 +926,35 @@ impl SocketCore {
         payload: &[u8],
         options: SendOptions,
     ) -> Poll<std::io::Result<()>> {
-        // SCTP has no empty message, and Linux answers a bare `EINVAL`.
-        if payload.is_empty() {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "a message has one octet at least: SCTP has no empty message",
-            )));
-        }
-        let info = SndInfoWire::new(options, assoc_id);
+        check_not_empty(&[(payload, options)])?;
         loop {
-            // After the end, the same answer at each call: the error of an association that
-            // was aborted or lost, and a broken pipe for one that was shut down.
-            if let Some(end) = self.end() {
-                return Poll::Ready(Err(end
-                    .err()
-                    .unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE))));
+            if let Some(error) = self.send_end() {
+                return Poll::Ready(Err(error));
             }
             let mut guard = ready!(self.fd.poll_write_ready(cx))?;
-            if let Ok(result) = guard.try_io(|inner| {
-                let _sending = self.sending.lock().unwrap_or_else(PoisonError::into_inner);
-                sys::sctp_sendmsg_once(inner.as_fd(), to, payload, info)
-            }) {
-                if let Err(error) = &result {
-                    // This call may be the one that Linux tells of the end
-                    self.note_error(error);
-                    if let Some(end) = self.end() {
-                        return Poll::Ready(Err(end
-                            .err()
-                            .unwrap_or_else(|| std::io::Error::from_raw_os_error(libc::EPIPE))));
-                    }
-                    if let Some(stream) = self.stream_out_of_range(error, assoc_id, options) {
-                        return Poll::Ready(Err(stream));
-                    }
-                    if error.raw_os_error() == Some(libc::EMSGSIZE) {
-                        return Poll::Ready(Err(self.too_long(payload.len())));
-                    }
-                }
+            if let Some(result) = self.try_send(&mut guard, to, assoc_id, payload, options) {
                 return Poll::Ready(result);
             }
         }
+    }
+
+    // One send once the socket is writable. `None` when it takes nothing yet.
+    fn try_send(
+        &self,
+        guard: &mut AsyncFdReadyGuard<'_, OwnedFd>,
+        to: Option<SocketAddr>,
+        assoc_id: AssociationId,
+        payload: &[u8],
+        options: SendOptions,
+    ) -> Option<std::io::Result<()>> {
+        let info = SndInfoWire::new(options, assoc_id);
+        let sent = guard
+            .try_io(|inner| {
+                let _sending = self.sending.lock().unwrap_or_else(PoisonError::into_inner);
+                sys::sctp_sendmsg_once(inner.as_fd(), to, payload, info)
+            })
+            .ok()?;
+        Some(sent.map_err(|error| self.send_error(error, assoc_id, payload.len(), options)))
     }
 }
 
