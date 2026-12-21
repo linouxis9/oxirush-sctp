@@ -8,6 +8,8 @@
   send buffer it waited for the peer, or blocked the thread of the runtime.
 - After an abort, or after the loss of the peer, every task gets the error. When several tasks used
   the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
+- `recv_many` and the `Reader` of a driver return the messages that came before an abort. They
+  returned the error first, and a loop that ended there lost the messages.
 - `send` returns the end of an association that ended before it was accepted. It waited for ever.
 - A `send` on an endpoint that waits for room returns `BrokenPipe` when its association ends. It
   could wait for ever.

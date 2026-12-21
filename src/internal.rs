@@ -460,11 +460,12 @@ impl SocketCore {
                 });
             }
             if let Err(error) = self.read_batch(&mut receiving.partial, limit, &mut results) {
-                // Mostly `WouldBlock`
-                match self.note_received(Err(error)) {
-                    Some(end) => break end.map(|_| 0),
-                    None => continue,
+                // `recvmmsg` gives the error of an association that has ended once, and before
+                // what had arrived: that is read first, up to the end of the stream
+                if self.note_error(&error) {
+                    continue;
                 }
+                break self.or_the_end(Err(error)).map(|_| 0);
             }
             let mut delivered = 0;
             let mut end = None;
@@ -683,7 +684,9 @@ impl SocketCore {
         let _sending = lock(&self.sending);
         FLAGS
             .with_borrow_mut(|flags| Self::send_flagged(fd, messages, flags))
-            .inspect_err(|error| self.note_error(error))
+            .inspect_err(|error| {
+                self.note_error(error);
+            })
     }
 
     // `send_batch_once`, with a vector of the thread for the flags.
@@ -780,7 +783,9 @@ impl SocketCore {
             Ok(Some(NotificationOrData::Data(_))) => return Some(received),
             // A message longer than the limit was discarded: the caller is told
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Some(received),
-            Err(error) => self.note_error(error),
+            Err(error) => {
+                self.note_error(error);
+            }
             // The peer shut the association down, unless this side has shut it down for
             // reading, or the end has been told
             Ok(None) => {
@@ -789,22 +794,30 @@ impl SocketCore {
                 }
             }
         }
-        Some(match self.ends.recv() {
+        Some(self.or_the_end(received))
+    }
+
+    // The end once it is known, for `received` of a kernel that holds nothing more.
+    fn or_the_end(&self, received: Received) -> Received {
+        match self.ends.recv() {
             Some(end) => end.map(|()| None),
             None => received,
-        })
+        }
     }
 
     // Records the end of the association of a one-to-one socket when Linux tells it to a call
     // that fails with `error`. The call still holds `receiving` or `sending`: another call
     // that finds the association gone, without the error, waits for this one in `settle`.
-    fn note_error(&self, error: &std::io::Error) {
+    // Whether `error` told the end.
+    fn note_error(&self, error: &std::io::Error) -> bool {
         if self.style == SocketToAssociation::OneToOne
             && let Some(end) = error.raw_os_error().and_then(End::of_error)
             && self.association_is_gone()
         {
             self.set_end(end);
+            return true;
         }
+        false
     }
 
     // Whether a one-to-one socket has no association any more.
@@ -948,8 +961,9 @@ impl SocketCore {
         let info = SndInfoWire::new(options, assoc_id);
         let sent = {
             let _sending = lock(&self.sending);
-            sys::sctp_sendmsg_once(self.as_fd(), to, payload, info)
-                .inspect_err(|error| self.note_error(error))
+            sys::sctp_sendmsg_once(self.as_fd(), to, payload, info).inspect_err(|error| {
+                self.note_error(error);
+            })
         };
         sent.map_err(|error| self.send_error(error, assoc_id, payload.len(), options))
     }

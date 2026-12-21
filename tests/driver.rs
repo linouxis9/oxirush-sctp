@@ -342,6 +342,29 @@ async fn the_end_of_the_association_ends_the_reader_and_the_writer() {
 
 /// An endpoint, and a peer that has an association with it, whose ID at the endpoint the
 /// first message gives.
+/// What the peer sent before it aborted passes through the reader, and the error after it.
+#[tokio::test]
+async fn the_reader_passes_on_the_messages_before_an_abort() {
+    let (client, server) = pair().await;
+    for index in 0..20 {
+        let sent = client.send(&numbered(index), SendOptions::new()).await;
+        sent.unwrap();
+    }
+    while client.status().unwrap().unacked_data != 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    client.abort(b"").unwrap();
+    let (_writer, mut reader) = driver::spawn(server, DriverConfig::default()).unwrap();
+    for index in 0..20 {
+        assert_eq!(number(&next_payload(&mut reader).await), index);
+    }
+    let ended = tokio::time::timeout(WAIT, reader.recv()).await.unwrap();
+    let error = ended.expect("the error of the abort").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    let ended = tokio::time::timeout(WAIT, reader.recv()).await.unwrap();
+    assert!(ended.is_none());
+}
+
 async fn endpoint_and_peer() -> (OneToManyEndpoint, ConnectedSocket, AssociationId) {
     let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();

@@ -470,6 +470,28 @@ async fn a_shutdown_of_both_directions_ends_both() {
     assert!(is_end(&recv(&peer).await));
 }
 
+/// What the peer sent before it aborted is received, in each way, and the error after it.
+#[tokio::test]
+async fn the_messages_before_an_abort_are_received_before_its_error() {
+    for kind in 0..3 {
+        let (client, peer) = pair().await;
+        peer.options().set_nodelay(true).unwrap();
+        let messages: Vec<Vec<u8>> = (0..20_u8).map(|index| vec![index; 10]).collect();
+        for message in &messages {
+            peer.send(message, SendOptions::new()).await.unwrap();
+        }
+        arrived(&peer).await;
+        abort(peer);
+        let received = recv_all(kind, &client).await;
+        assert_eq!(received, (messages, Some(libc::ECONNRESET)), "{kind}");
+        // And at each later call, in each way
+        for kind in 0..3 {
+            let received = recv_all(kind, &client).await;
+            assert_eq!(received, (Vec::new(), Some(libc::ECONNRESET)));
+        }
+    }
+}
+
 /// The peer aborts while several tasks send. Linux tells one call alone of the abort, and each
 /// of the others that the association is gone: every task learns of the abort all the same,
 /// and none of a shutdown.
