@@ -100,6 +100,46 @@ async fn end(senders: Vec<Sender>, why: &str) {
     }
 }
 
+/// The peer shut its association down and reads nothing. A send that finds no room after that
+/// fails at once: on the endpoint, and on a socket that `peeloff` gave.
+#[tokio::test]
+async fn a_send_at_a_full_buffer_fails_after_a_shutdown_by_the_peer() {
+    for peeled in [false, true] {
+        let endpoint = endpoint();
+        let (peer, association) = peer_of(&endpoint).await;
+        let socket = peeled.then(|| endpoint.peeloff(association).unwrap());
+        let shuts_down = || match &socket {
+            Some(socket) => socket.status().unwrap().state == ConnState::ShutdownReceived,
+            None => endpoint.status(association).unwrap().state == ConnState::ShutdownReceived,
+        };
+        let payload = &[7; 1000][..];
+        let send = async |kind| match &socket {
+            None => send_by(kind, &endpoint, association).await,
+            Some(socket) if kind == 0 => socket.send(payload, SendOptions::new()).await,
+            Some(socket) => {
+                let messages = [(payload, SendOptions::new())];
+                socket.send_many(&messages).await.map(|_| ())
+            }
+        };
+        let mut waits = 0;
+        while waits < 3 {
+            match tokio::time::timeout(Duration::from_millis(250), send(0)).await {
+                Ok(sent) => sent.unwrap(),
+                Err(_) => waits += 1,
+            }
+        }
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        while !shuts_down() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for kind in 0..3 {
+            let sent = tokio::time::timeout(WAIT, send(kind)).await;
+            let sent = sent.unwrap_or_else(|_| panic!("send {kind}, peeled {peeled}: no end"));
+            assert_eq!(sent.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        }
+    }
+}
+
 /// The peer aborts its association, the only one of the endpoint: Linux does not say that the
 /// socket is writable. The endpoint sends to a new peer after that.
 #[tokio::test]

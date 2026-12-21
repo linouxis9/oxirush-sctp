@@ -455,6 +455,66 @@ async fn a_read_shutdown_ends_receive_and_leaves_send() {
     );
 }
 
+/// The peer shuts the association down and reads nothing. A send at a full buffer fails at
+/// once, whether it began to wait before that or begins after it. Nobody receives.
+#[tokio::test]
+async fn a_shutdown_by_the_peer_ends_a_send_at_a_full_buffer() {
+    for waits in [true, false] {
+        for kind in 0..3 {
+            let (client, peer) = pair_with_buffers(Some(8192)).await;
+            fill(&client).await;
+            let mut send = std::pin::pin!(send_by(kind, &client));
+            let mut begun = false;
+            if waits {
+                let first = tokio::time::timeout(Duration::from_millis(50), send.as_mut()).await;
+                assert!(first.is_err(), "{first:?}");
+                begun = true;
+            }
+            peer.shutdown(Shutdown::Write).unwrap();
+            if !begun {
+                let received = async {
+                    while client.status().unwrap().state != ConnState::ShutdownReceived {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(WAIT, received).await.unwrap();
+            }
+            let sent = tokio::time::timeout(WAIT, send).await;
+            let sent = sent.unwrap_or_else(|_| panic!("send {kind}, waits {waits}: no end"));
+            assert_eq!(
+                sent.unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "send {kind}, waits {waits}"
+            );
+        }
+    }
+}
+
+/// This side shut the socket down for reading alone. A send at a full buffer waits for room,
+/// and the peer receives it.
+#[tokio::test]
+async fn a_read_shutdown_leaves_a_send_at_a_full_buffer() {
+    for kind in 0..3 {
+        let (client, peer) = pair_with_buffers(Some(8192)).await;
+        client.shutdown(Shutdown::Read).unwrap();
+        fill(&client).await;
+        let mut send = std::pin::pin!(send_by(kind, &client));
+        let first = tokio::time::timeout(Duration::from_millis(50), send.as_mut()).await;
+        assert!(first.is_err(), "{first:?}");
+        let received = async {
+            loop {
+                match peer.recv().await.unwrap().unwrap() {
+                    NotificationOrData::Data(message) if message.payload == b"late" => break,
+                    _ => {}
+                }
+            }
+        };
+        let both = async { tokio::join!(send, received) };
+        let (sent, ()) = tokio::time::timeout(WAIT, both).await.unwrap();
+        sent.unwrap();
+    }
+}
+
 /// This side shut both directions down: `None` for `recv`, a broken pipe for `send`, and
 /// the end for the peer.
 #[tokio::test]

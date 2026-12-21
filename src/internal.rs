@@ -8,7 +8,7 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use tokio::io::Interest;
@@ -21,7 +21,7 @@ mod notifications;
 mod receive;
 pub(crate) mod sys;
 use ends::{End, Ends};
-use io::{Io, Wait};
+use io::{Io, Wait, Waited};
 use receive::{DEFAULT_MAX_MESSAGE_SIZE, PartialMessage};
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -53,6 +53,9 @@ struct Receiving {
 pub(crate) struct SocketCore {
     io: Arc<Io>,
     style: SocketToAssociation,
+    // Whether Linux closes the read side of the socket when the peer shuts down. It does not for
+    // an endpoint, nor for a socket that `peeloff` gave.
+    tells_shutdown: bool,
     // Held by every read while it calls the kernel, and until it has recorded what the kernel
     // told of the end of the association. A call that takes `sending` too takes it after.
     receiving: Mutex<Receiving>,
@@ -172,6 +175,7 @@ impl SocketCore {
         Ok(Self {
             io: Arc::new(Io::new(fd)?),
             style,
+            tells_shutdown: style == SocketToAssociation::OneToOne,
             receiving: Mutex::new(Receiving::default()),
             has_pending: AtomicBool::new(false),
             max_message_size: AtomicUsize::new(DEFAULT_MAX_MESSAGE_SIZE),
@@ -333,7 +337,8 @@ impl SocketCore {
                 error
             }
         })?;
-        let peeled = Self::from_association(peeled)?;
+        let mut peeled = Self::from_association(peeled)?;
+        peeled.tells_shutdown = false;
         peeled.inherit(self);
         // The sends to the association that wait have none on this socket any more
         self.io.wake_senders();
@@ -565,13 +570,17 @@ impl SocketCore {
         assoc_id: AssociationId,
         attempt: impl Fn() -> std::io::Result<R>,
     ) -> std::io::Result<R> {
-        let attempt = || self.ends.send().map_or_else(&attempt, Err);
+        let blocked = AtomicU64::new(0);
+        let attempt = || {
+            blocked.store(self.io.count(), Ordering::Relaxed);
+            self.ends.send().map_or_else(&attempt, Err)
+        };
         // An abort is an error of the socket, which does not make it writable
         let interest = Interest::WRITABLE | Interest::ERROR;
         let mut sent = pin!(self.io.fd.async_io(interest, |_| attempt()));
         let mut wait = Wait::default();
         poll_fn(|cx| match sent.as_mut().poll(cx) {
-            Poll::Pending => self.poll_not_writable(cx, &mut wait, assoc_id, attempt),
+            Poll::Pending => self.poll_not_writable(cx, &mut wait, assoc_id, &blocked, attempt),
             sent => sent,
         })
         .await
@@ -584,25 +593,41 @@ impl SocketCore {
         assoc_id: AssociationId,
         attempt: impl Fn() -> std::io::Result<R>,
     ) -> Poll<std::io::Result<R>> {
-        let attempt = || self.ends.send().map_or_else(&attempt, Err);
+        let blocked = AtomicU64::new(0);
+        let attempt = || {
+            blocked.store(self.io.count(), Ordering::Relaxed);
+            self.ends.send().map_or_else(&attempt, Err)
+        };
+        let mut wait = lock(&self.polled_wait);
         while let Poll::Ready(guard) = self.io.fd.poll_write_ready(cx) {
             if let Ok(sent) = guard?.try_io(|_| attempt()) {
+                *wait = Wait::default();
                 return Poll::Ready(sent);
             }
         }
-        self.poll_not_writable(cx, &mut lock(&self.polled_wait), assoc_id, attempt)
+        let sent = self.poll_not_writable(cx, &mut wait, assoc_id, &blocked, attempt);
+        if sent.is_ready() {
+            *wait = Wait::default();
+        }
+        sent
     }
 
     // The part of a send that waits while the socket is not writable. The caller has polled
     // for it to be. Linux does not say that it is writable at the end of each association, so
-    // `attempt` is called when the wait begins and at each change that `Io` tells.
+    // `attempt` is called at each change that `Io` tells. `attempt` puts the count of the
+    // changes before it in `blocked`, which is 0 if the caller did not call it.
     fn poll_not_writable<R>(
         &self,
         cx: &mut Context<'_>,
         wait: &mut Wait,
         assoc_id: AssociationId,
+        blocked: &AtomicU64,
         attempt: impl Fn() -> std::io::Result<R>,
     ) -> Poll<std::io::Result<R>> {
+        // At a full buffer Linux says nothing of a shutdown to the send itself. If it does not
+        // close the read side either, the send asks each time that it finds no room
+        let mut count = blocked.swap(0, Ordering::Relaxed);
+        let mut asks = !self.tells_shutdown && count != 0;
         loop {
             // The task has had its turn, or the socket has become writable: it is woken
             if self.io.is_writable(cx) {
@@ -611,13 +636,23 @@ impl SocketCore {
             if self.style == SocketToAssociation::OneToMany {
                 self.io.watch_changes();
             }
-            ready!(wait.poll(&self.io, cx));
-            if let Some(sent) = unless_it_blocks(attempt()) {
-                return Poll::Ready(sent);
+            let again = match wait.poll(&self.io, self.tells_shutdown, cx) {
+                Waited::Begins => count != self.io.count(),
+                Waited::GoesOn => false,
+                Waited::Ends => true,
+            };
+            if again {
+                if let Some(sent) = unless_it_blocks(attempt()) {
+                    return Poll::Ready(sent);
+                }
+                count = blocked.swap(0, Ordering::Relaxed);
+                asks = true;
             }
-            // Linux says so when there is room alone
-            if self.is_shutting_down(assoc_id) {
+            if std::mem::take(&mut asks) && self.is_shutting_down(assoc_id) {
                 return Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::EPIPE)));
+            }
+            if !again {
+                return Poll::Pending;
             }
         }
     }
@@ -1097,6 +1132,36 @@ mod tests {
                 assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
                 assert!(core.receiving.lock().unwrap().partial.is_some());
             }
+        }
+    }
+
+    /// A send that finds no room waits after one attempt. It tries again if something changed
+    /// between this attempt and the wait.
+    #[tokio::test]
+    async fn a_send_that_waits_tries_once() {
+        for changes in [false, true] {
+            let (listener, address) = listening(SocketToAssociation::OneToOne);
+            let core = SocketCore::new(libc::AF_INET, SocketToAssociation::OneToOne).unwrap();
+            let core = core.connect(&[address]).await.unwrap();
+            let _peer = listener.accept().await.unwrap();
+            let attempts = AtomicUsize::new(0);
+            let attempt = || {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 && changes {
+                    core.io.wake_senders();
+                }
+                Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
+            };
+            let blocked = async {
+                core.io.fd.writable().await.unwrap().retain_ready();
+                let mut one = std::pin::pin!(core.send_with(0, attempt));
+                std::future::poll_fn(|cx| {
+                    assert!(one.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            };
+            blocked.await;
+            assert_eq!(attempts.load(Ordering::Relaxed), 1 + usize::from(changes));
         }
     }
 

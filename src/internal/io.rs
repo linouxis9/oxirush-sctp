@@ -2,6 +2,7 @@
 use std::future::poll_fn;
 use std::os::fd::OwnedFd;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::Interest;
@@ -18,6 +19,9 @@ pub(super) struct Io {
     // association makes it readable. The send can then clear that it is readable, which `recv`
     // relies on in `fd`.
     changes: OnceLock<AsyncFd<OwnedFd>>,
+    // How many such changes there were, from 1. A send that finds no room compares it with what
+    // it was before, once it waits.
+    count: AtomicU64,
 }
 
 impl Io {
@@ -27,6 +31,7 @@ impl Io {
             fd,
             changed: Notify::new(),
             changes: OnceLock::new(),
+            count: AtomicU64::new(1),
         })
     }
 
@@ -38,7 +43,13 @@ impl Io {
 
     /// Wakes every send that waits, to be tried again.
     pub(super) fn wake_senders(&self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_waiters();
+    }
+
+    /// How many changes there were after which a send must be tried again.
+    pub(super) fn count(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
     }
 
     /// Has the next waits of `wait_to_send` wait for the changes of the associations too.
@@ -54,35 +65,44 @@ impl Io {
     }
 
     // Completes when a send that found no room may be taken, or fail, although the socket is
-    // not writable: the socket has an error, an association has changed, or `wake_senders`
-    // was called after the first poll.
-    async fn wait_to_send(&self) {
+    // not writable: the socket has an error, an association has changed, `wake_senders` was
+    // called after the first poll, or, with `shutdown`, the peer has shut the association down.
+    // It returns whether it was the last of these, which Tokio tells again at each wait.
+    async fn wait_to_send(&self, shutdown: bool) -> bool {
         let mut told = pin!(self.changed.notified());
-        let mut error = pin!(cleared(&self.fd, Interest::ERROR));
+        let mut error = pin!(self.cleared(&self.fd, Interest::ERROR));
         let mut change = pin!(async {
             match self.changes.get() {
-                Some(fd) => cleared(fd, Interest::READABLE).await,
+                Some(fd) => self.cleared(fd, Interest::READABLE).await,
                 None => std::future::pending().await,
             }
         });
+        // This interest has the closed read side without the messages that arrive: SCTP has no
+        // priority data
+        let mut closed = pin!(self.fd.ready(Interest::PRIORITY));
         poll_fn(|cx| {
+            if shutdown && closed.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(true);
+            }
             let ready = told.as_mut().poll(cx).is_ready()
                 || error.as_mut().poll(cx).is_ready()
                 || change.as_mut().poll(cx).is_ready();
             if ready {
-                Poll::Ready(())
+                Poll::Ready(false)
             } else {
                 Poll::Pending
             }
         })
-        .await;
+        .await
     }
-}
 
-// Waits for `interest`, and clears it: the caller tries its call after that.
-async fn cleared(fd: &AsyncFd<OwnedFd>, interest: Interest) {
-    if let Ok(mut guard) = fd.ready(interest).await {
-        guard.clear_ready();
+    // Waits for `interest`, and clears it: the caller tries its call after that, and so does a
+    // send that begins to wait meanwhile, by the count.
+    async fn cleared(&self, fd: &AsyncFd<OwnedFd>, interest: Interest) {
+        if let Ok(mut guard) = fd.ready(interest).await {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            guard.clear_ready();
+        }
     }
 }
 
@@ -97,29 +117,47 @@ fn register(fd: OwnedFd, interest: Interest) -> std::io::Result<AsyncFd<OwnedFd>
 
 /// What a send that found no room waits for, once it waits.
 #[derive(Default)]
-pub(super) struct Wait(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
+pub(super) struct Wait {
+    until: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
+    // The send was told that the read side is closed.
+    shutdown: bool,
+}
+
+/// What a poll of a `Wait` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Waited {
+    /// The send begins to wait. What changed before is not told.
+    Begins,
+    /// The send still waits.
+    GoesOn,
+    /// The send is to be tried again.
+    Ends,
+}
 
 impl Wait {
-    /// `Ready` when the send is to be tried again: at the first poll, because what changed
-    /// before it is not told, and then as `Io::wait_to_send` says.
-    pub(super) fn poll(&mut self, io: &Arc<Io>, cx: &mut Context<'_>) -> Poll<()> {
-        let begins = self.0.is_none();
-        let wait = self.0.get_or_insert_with(|| {
+    /// `shutdown` is whether Linux closes the read side of this socket when the peer shuts down.
+    pub(super) fn poll(&mut self, io: &Arc<Io>, shutdown: bool, cx: &mut Context<'_>) -> Waited {
+        let begins = self.until.is_none();
+        let shutdown = shutdown && !self.shutdown;
+        let until = self.until.get_or_insert_with(|| {
             let io = io.clone();
-            Box::pin(async move { io.wait_to_send().await })
+            Box::pin(async move { io.wait_to_send(shutdown).await })
         });
-        if wait.as_mut().poll(cx).is_ready() {
-            self.0 = None;
-        } else if !begins {
-            return Poll::Pending;
+        match until.as_mut().poll(cx) {
+            Poll::Ready(shutdown) => {
+                self.until = None;
+                self.shutdown |= shutdown;
+                Waited::Ends
+            }
+            Poll::Pending if begins => Waited::Begins,
+            Poll::Pending => Waited::GoesOn,
         }
-        Poll::Ready(())
     }
 }
 
 impl std::fmt::Debug for Wait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Wait").field(&self.0.is_some()).finish()
+        f.debug_tuple("Wait").field(&self.until.is_some()).finish()
     }
 }
 
@@ -143,7 +181,7 @@ mod tests {
     #[test]
     fn a_wait_to_send_ends_for_each_reason() {
         crate::bounded(|| async {
-            for reason in ["told", "an error", "a change"] {
+            for reason in ["told", "an error", "a change", "a shutdown"] {
                 let style = if reason == "a change" {
                     OneToMany
                 } else {
@@ -154,7 +192,17 @@ mod tests {
                     sys::sctp_listen_internal(core.as_fd(), 1).unwrap();
                     core.io.watch_changes();
                 }
-                let mut wait = std::pin::pin!(core.io.wait_to_send());
+                let accepted = (reason == "a shutdown").then(|| {
+                    let (listener, address) = bound(OneToOne);
+                    sys::sctp_listen_internal(listener.as_fd(), 1).unwrap();
+                    sys::initiate_connect(core.as_fd(), &[address]).unwrap();
+                    listener
+                });
+                let accepted = match &accepted {
+                    Some(listener) => Some(listener.accept().await.unwrap()),
+                    None => None,
+                };
+                let mut wait = std::pin::pin!(core.io.wait_to_send(true));
                 std::future::poll_fn(|cx| {
                     assert!(wait.as_mut().poll(cx).is_pending(), "{reason}");
                     Poll::Ready(())
@@ -163,6 +211,10 @@ mod tests {
                 let (peer, closed) = bound(OneToOne);
                 match reason {
                     "told" => core.io.wake_senders(),
+                    "a shutdown" => {
+                        let (peer, _) = accepted.as_ref().unwrap();
+                        peer.shutdown(std::net::Shutdown::Write).unwrap();
+                    }
                     // Nothing listens there: the connection is refused
                     "an error" => {
                         sys::initiate_connect(core.as_fd(), &[closed]).unwrap();
@@ -171,7 +223,7 @@ mod tests {
                         sys::initiate_connect(peer.as_fd(), &[address]).unwrap();
                     }
                 }
-                wait.await;
+                assert_eq!(wait.await, reason == "a shutdown");
             }
         });
     }
