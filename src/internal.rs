@@ -1122,6 +1122,41 @@ mod tests {
         peer
     }
 
+    /// What an earlier call has read is returned at once, although the kernel holds nothing. Another
+    /// task may have found the socket empty meanwhile, after which Tokio waits for more.
+    #[test]
+    fn what_was_read_before_does_not_wait_for_the_kernel() {
+        crate::bounded(|| async {
+            let (listener, address) = listening(SocketToAssociation::OneToOne);
+            let _peer = peer_that_sent(address, b"one").await;
+            let (core, _) = listener.accept().await.unwrap();
+            assert!(core.recv().await.unwrap().is_some());
+            let discarded = || {
+                let error = std::io::ErrorKind::InvalidData.into();
+                core.leave_pending(&mut lock(&core.receiving), Err(error));
+            };
+            // The socket is empty, and Tokio knows it
+            poll_fn(|cx| {
+                assert!(core.poll_recv(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let mut out = Vec::new();
+            for call in 0..4 {
+                discarded();
+                let error = match call {
+                    0 => core.recv().await.unwrap_err(),
+                    1 => poll_fn(|cx| core.poll_recv(cx)).await.unwrap_err(),
+                    2 => core.recv_many(&mut out, 9).await.unwrap_err(),
+                    _ => poll_fn(|cx| core.poll_recv_many(cx, &mut out, 9))
+                        .await
+                        .unwrap_err(),
+                };
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            }
+        });
+    }
+
     /// A socket of one association keeps its association changes subscribed when the caller
     /// unsubscribes them: it learns of the end of its association through them.
     #[tokio::test]
