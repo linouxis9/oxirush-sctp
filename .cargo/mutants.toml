@@ -50,6 +50,8 @@ exclude_re = [
     # A batch of reads interrupted by a signal: it does not wait, so no signal interrupts
     # it.
     'src/internal\.rs:.*: replace match guard error\.kind\(\) == std::io::ErrorKind::Interrupted with false in SocketCore::read_batch$',
+    # The debug text of a wait inside the socket, which nobody reads.
+    'src/internal/io\.rs:.*: replace <impl std::fmt::Debug for Wait>::fmt ',
     # A single message has no next to bundle with: the mutant reads the send buffer, and
     # sends it alike.
     'src/internal\.rs:\d+:39: replace > with >= in SocketCore::send_flagged$',
