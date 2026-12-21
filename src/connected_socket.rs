@@ -404,7 +404,7 @@ impl ConnectedSocket {
             Ok(result) => result.map(|()| unread),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("the peer did not answer the shutdown within {deadline:?}"),
+                format!("the association did not end within {deadline:?}"),
             )),
         }
     }

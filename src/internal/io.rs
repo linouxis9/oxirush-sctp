@@ -122,3 +122,57 @@ impl std::fmt::Debug for Wait {
         f.debug_tuple("Wait").field(&self.0.is_some()).finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::SocketToAssociation::{self, OneToMany, OneToOne};
+    use crate::internal::{SocketCore, sys};
+    use std::os::fd::AsFd;
+    use std::task::Poll;
+
+    /// A socket bound to an address of the loopback interface, and that address.
+    fn bound(style: SocketToAssociation) -> (SocketCore, std::net::SocketAddr) {
+        let core = SocketCore::new(libc::AF_INET, style).unwrap();
+        let any_port = "127.0.0.1:0".parse().unwrap();
+        sys::sctp_bindx_internal(core.as_fd(), &[any_port], crate::BindxFlags::Add).unwrap();
+        let address = sys::local_addr(core.as_fd()).unwrap();
+        (core, address)
+    }
+
+    /// Each of the three reasons to try a send again ends the wait by itself.
+    #[test]
+    fn a_wait_to_send_ends_for_each_reason() {
+        crate::bounded(|| async {
+            for reason in ["told", "an error", "a change"] {
+                let style = if reason == "a change" {
+                    OneToMany
+                } else {
+                    OneToOne
+                };
+                let (core, address) = bound(style);
+                if style == OneToMany {
+                    sys::sctp_listen_internal(core.as_fd(), 1).unwrap();
+                    core.io.watch_changes();
+                }
+                let mut wait = std::pin::pin!(core.io.wait_to_send());
+                std::future::poll_fn(|cx| {
+                    assert!(wait.as_mut().poll(cx).is_pending(), "{reason}");
+                    Poll::Ready(())
+                })
+                .await;
+                let (peer, closed) = bound(OneToOne);
+                match reason {
+                    "told" => core.io.wake_senders(),
+                    // Nothing listens there: the connection is refused
+                    "an error" => {
+                        sys::initiate_connect(core.as_fd(), &[closed]).unwrap();
+                    }
+                    _ => {
+                        sys::initiate_connect(peer.as_fd(), &[address]).unwrap();
+                    }
+                }
+                wait.await;
+            }
+        });
+    }
+}
