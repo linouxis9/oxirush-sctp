@@ -1,7 +1,7 @@
 //! What `recv` and `send` of a one-to-one socket return once they have ended, at each call.
 use crate::{AssocChangeState, Notification};
 use std::net::Shutdown;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// How the association ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,14 +23,17 @@ impl End {
         .then_some(Self::Error(error))
     }
 
-    /// The end that `notification` tells. It does not say whether the peer aborted the
-    /// association or was lost.
+    /// The end that `notification` tells. The one of an abort by the peer has its ABORT chunk;
+    /// another association that is not shut down was lost.
     pub(super) fn of_notification(notification: &Notification) -> Option<Self> {
         let Notification::AssociationChange(change) = notification else {
             return None;
         };
         match change.state {
             AssocChangeState::ShutdownComplete => Some(Self::ShutDown),
+            AssocChangeState::CommLost if change.info.is_empty() => {
+                Some(Self::Error(libc::ETIMEDOUT))
+            }
             AssocChangeState::CommLost => Some(Self::Error(libc::ECONNRESET)),
             _ => None,
         }
@@ -48,8 +51,9 @@ const END_OF_STREAM: i32 = -1;
 pub(super) struct Ends {
     recv: AtomicI32,
     send: AtomicI32,
-    // Whether the association has ended, whatever this side has shut down before.
-    association: AtomicBool,
+    // How the association has ended, whatever this side has shut down before. An abort or the
+    // loss of the peer counts after a shutdown too, which may not have been complete.
+    association: AtomicI32,
 }
 
 impl Ends {
@@ -72,7 +76,15 @@ impl Ends {
 
     /// Whether a call has learned of the end of the association.
     pub(super) fn association_has_ended(&self) -> bool {
-        self.association.load(Ordering::Acquire)
+        self.association.load(Ordering::Acquire) != OPEN
+    }
+
+    /// The error of an association that has not been shut down in order.
+    pub(super) fn association_error(&self) -> Option<std::io::Error> {
+        match self.association.load(Ordering::Acquire) {
+            OPEN | END_OF_STREAM => None,
+            error => Some(std::io::Error::from_raw_os_error(error)),
+        }
     }
 
     /// The association has ended. Whether `recv` ends with it.
@@ -81,25 +93,28 @@ impl Ends {
             End::ShutDown => (END_OF_STREAM, libc::EPIPE),
             End::Error(error) => (error, error),
         };
-        set_if_open(&self.send, send);
-        let ended = set_if_open(&self.recv, recv);
-        self.association.store(true, Ordering::Release);
+        replace(&self.send, OPEN, send);
+        let ended = replace(&self.recv, OPEN, recv);
+        if !replace(&self.association, OPEN, recv) {
+            replace(&self.association, END_OF_STREAM, recv);
+        }
         ended
     }
 
     /// This side shuts the socket down.
     pub(super) fn shut_down(&self, how: Shutdown) {
         if how != Shutdown::Write {
-            set_if_open(&self.recv, END_OF_STREAM);
+            replace(&self.recv, OPEN, END_OF_STREAM);
         }
         if how != Shutdown::Read {
-            set_if_open(&self.send, libc::EPIPE);
+            replace(&self.send, OPEN, libc::EPIPE);
         }
     }
 }
 
-fn set_if_open(slot: &AtomicI32, end: i32) -> bool {
-    slot.compare_exchange(OPEN, end, Ordering::AcqRel, Ordering::Acquire)
+// Whether `slot` had `old`, and has `new` now.
+fn replace(slot: &AtomicI32, old: i32, new: i32) -> bool {
+    slot.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
 }
 
@@ -132,6 +147,47 @@ mod tests {
         assert!(ends.set(End::ShutDown));
         assert!(!ends.set(End::Error(reset)));
         assert_eq!((recv(&ends), send(&ends)), (Some(None), Some(libc::EPIPE)));
+    }
+
+    /// An association that is aborted while it shuts down was not shut down in order.
+    #[test]
+    fn an_error_of_the_association_counts_after_a_shutdown() {
+        let error = |ends: &Ends| {
+            let error = ends.association_error();
+            error.and_then(|error| error.raw_os_error())
+        };
+        let (reset, timeout) = (libc::ECONNRESET, libc::ETIMEDOUT);
+        let ends = Ends::default();
+        ends.set(End::ShutDown);
+        assert_eq!((ends.association_has_ended(), error(&ends)), (true, None));
+        for end in [End::Error(reset), End::ShutDown, End::Error(timeout)] {
+            ends.set(end);
+            assert_eq!(error(&ends), Some(reset));
+        }
+    }
+
+    /// Linux puts the ABORT chunk of the peer in the notification of its abort.
+    #[test]
+    fn the_notification_of_an_abort_has_its_chunk() {
+        let change = |state, info: &[u8]| {
+            Notification::AssociationChange(crate::AssociationChange {
+                state,
+                cause: 0,
+                outbound_streams: 0,
+                inbound_streams: 0,
+                assoc_id: 0,
+                info: info.to_vec(),
+            })
+        };
+        let lost = AssocChangeState::CommLost;
+        for (state, info, end) in [
+            (lost, &[6, 0, 0, 4][..], Some(End::Error(libc::ECONNRESET))),
+            (lost, &[], Some(End::Error(libc::ETIMEDOUT))),
+            (AssocChangeState::ShutdownComplete, &[], Some(End::ShutDown)),
+            (AssocChangeState::CommUp, &[], None),
+        ] {
+            assert_eq!(End::of_notification(&change(state, info)), end);
+        }
     }
 
     /// Each half that this side shuts down says so whatever becomes of the association, which

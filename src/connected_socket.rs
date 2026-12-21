@@ -342,11 +342,15 @@ impl ConnectedSocket {
     /// Closes the association without losing a message.
     ///
     /// It waits until the peer has received everything, for `deadline` at most. It returns the messages
-    /// of the peer that you had not read.
+    /// of the peer that you had not read. A message longer than
+    /// [`max_message_size`][crate::SocketOptions::set_max_message_size] is left out.
     ///
     /// # Errors
     ///
-    /// - `TimedOut`: the peer did not answer before the deadline.
+    /// After an error, the peer may not have received everything, and the messages that you had not
+    /// read are lost.
+    ///
+    /// - `TimedOut`: the peer has not received everything before the deadline, or it no longer answers.
     /// - `ConnectionReset`: the peer aborted the association.
     ///
     /// # Panics
@@ -376,21 +380,24 @@ impl ConnectedSocket {
     /// # }
     /// ```
     pub async fn close(self, deadline: std::time::Duration) -> std::io::Result<Vec<ReceivedData>> {
-        // A socket of one association keeps its state after the association ends: the
-        // shutdown succeeds, and `recv` says how it ended
-        self.core.shutdown(std::net::Shutdown::Write)?;
+        // It fails for an association that has ended: `recv` says how
+        let _ = self.core.shutdown(std::net::Shutdown::Write);
         let mut unread = Vec::new();
-        let ended = tokio::time::timeout(deadline, async {
+        let closed = tokio::time::timeout(deadline, async {
             loop {
-                match self.core.recv().await? {
-                    None => return std::io::Result::Ok(()),
-                    Some(NotificationOrData::Data(message)) => unread.push(message),
-                    Some(_) => {}
+                match self.core.recv().await {
+                    // The peer has sent everything, but may not have received everything
+                    Ok(None) => return self.core.wait_until_gone().await,
+                    Ok(Some(NotificationOrData::Data(message))) => unread.push(message),
+                    Ok(Some(_)) => {}
+                    // A message over the limit, which was discarded
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+                    Err(error) => return Err(error),
                 }
             }
         })
         .await;
-        match ended {
+        match closed {
             Ok(result) => result.map(|()| unread),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,

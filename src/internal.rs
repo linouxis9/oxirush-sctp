@@ -831,6 +831,22 @@ impl SocketCore {
                 .is_err_and(|status| status.raw_os_error() == Some(libc::EINVAL))
     }
 
+    // Waits until the association is gone. Its error if it was aborted or lost, whatever
+    // `recv` has returned: the peer may lack messages that this side sent.
+    pub(crate) async fn wait_until_gone(&self) -> std::io::Result<()> {
+        // Linux tells a socket that both sides have shut down nothing more
+        let mut pause = std::time::Duration::from_millis(1);
+        while !self.association_is_gone() {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_millis(100));
+        }
+        let error = sys::socket_error(self.as_fd()).unwrap_or(0);
+        if let Some(end) = End::of_error(error) {
+            self.set_end(end);
+        }
+        self.ends.association_error().map_or(Ok(()), Err)
+    }
+
     // Records the end of the association when a call has found it gone and Linux has not told
     // it how. The caller holds `receiving`, so that no other call is about to record the end.
     // `otherwise` is the end if Linux has told no call.

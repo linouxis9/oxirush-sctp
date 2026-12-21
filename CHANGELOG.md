@@ -10,6 +10,9 @@
   the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
 - `recv_many` and the `Reader` of a driver return the messages that came before an abort. They
   returned the error first, and a loop that ended there lost the messages.
+- `close` returns when the peer has received everything. If the peer had shut down first, `close`
+  returned at once, and the last messages could be lost.
+- `close` goes on after an unread message that is too long. It failed with `InvalidData`.
 - `shutdown` and `close` work on a socket that `peeloff` returned. The peer learned nothing of a
   `shutdown`, and `close` always failed with `TimedOut`.
 - `send` returns the end of an association that ended before it was accepted. It waited for ever.

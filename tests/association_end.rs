@@ -840,6 +840,65 @@ async fn close_completes_when_the_peer_reads_nothing() {
     drop(peer);
 }
 
+/// The peer shuts down first and has not received everything: `close` completes when it has,
+/// and not when `recv` has returned `None`.
+#[tokio::test]
+async fn close_waits_until_the_peer_that_shut_down_first_has_everything() {
+    const MESSAGES: usize = 30;
+    for aborted in [false, true] {
+        let socket = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.options().set_recv_buffer_size(8192).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let client = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        let client = client.connect(listener.local_addr().unwrap()).await;
+        let client = client.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        for _ in 0..MESSAGES {
+            client.send(&[7; 1000], SendOptions::new()).await.unwrap();
+        }
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert!(is_end(&recv(&client).await));
+        assert_ne!(client.status().unwrap().unacked_data, 0);
+        let mut closed = tokio::spawn(client.close(WAIT));
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut closed).await;
+        assert!(early.is_err(), "closed too early: {early:?}");
+        if aborted {
+            abort(peer);
+            let error = closed.await.unwrap().unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ECONNRESET));
+        } else {
+            let (received, end) = recv_all(0, &peer).await;
+            assert_eq!((received.len(), end), (MESSAGES, None));
+            assert_eq!(closed.await.unwrap().unwrap(), []);
+        }
+    }
+}
+
+/// A message that is too long to be received is left out of what `close` returns.
+#[tokio::test]
+async fn close_goes_on_after_a_message_over_the_limit() {
+    let (client, peer) = pair().await;
+    client.options().set_nodelay(true).unwrap();
+    peer.options().set_max_message_size(10);
+    for payload in [&b"one"[..], &[0x5a; 20], b"two"] {
+        client.send(payload, SendOptions::new()).await.unwrap();
+    }
+    arrived(&client).await;
+    let unread = peer.close(WAIT).await.unwrap();
+    let unread: Vec<Vec<u8>> = unread.into_iter().map(|message| message.payload).collect();
+    assert_eq!(unread, [b"one", b"two"]);
+}
+
+/// A peer that does not read keeps `close` waiting until its deadline.
+#[tokio::test]
+async fn close_times_out_when_the_peer_has_no_room() {
+    let (client, _peer) = pair_with_buffers(Some(8192)).await;
+    fill(&client).await;
+    let error = client.close(Duration::from_millis(50)).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
 /// A socket peeled off from an endpoint shuts down and closes as any other.
 #[tokio::test]
 async fn a_peeled_off_socket_shuts_down_and_closes() {
