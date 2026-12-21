@@ -5,6 +5,7 @@
 
 use oxirush_sctp::*;
 use std::net::Shutdown;
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -698,6 +699,45 @@ async fn an_association_that_ended_before_connect_returned_has_its_messages() {
         let error = send(&client).await.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(end.unwrap_or(libc::EPIPE)));
     }
+}
+
+/// A descriptor whose association was shut down before the import, without a subscription to
+/// tell it: `recv` returns the end all the same.
+#[tokio::test]
+async fn an_imported_socket_whose_association_has_ended_says_so() {
+    let (client, peer) = pair().await;
+    // As a socket that the crate did not make: the kernel has the subscription of the
+    // association while it has one, and that of the socket after it
+    let unsubscribe = || {
+        // `struct sctp_event`: the association, the event and whether it is on
+        let mut off = [0_u8; 8];
+        off[4..6].copy_from_slice(&(Event::Association as u16).to_ne_bytes());
+        // Safety: `off` outlives the call, which only reads it.
+        let result = unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::IPPROTO_SCTP,
+                127,
+                off.as_ptr().cast(),
+                off.len() as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    };
+    unsubscribe();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert!(is_end(&recv(&peer).await));
+    while client.status().is_ok() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    unsubscribe();
+    let descriptor = client.as_fd().try_clone_to_owned().unwrap();
+    drop(client);
+    let imported = ConnectedSocket::try_from(descriptor).unwrap();
+    let received = recv(&imported).await;
+    assert!(is_end(&received), "{received:?}");
+    let error = send(&imported).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
 }
 
 /// A connection that the peer refuses is the error of `connect`, which has consumed the

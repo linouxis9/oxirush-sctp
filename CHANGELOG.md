@@ -12,6 +12,8 @@
   returned the error first, and a loop that ended there lost the messages.
 - `connect` succeeds if the peer ends the association at once, and `recv` returns what the peer sent
   before. `connect` failed with `ConnectionRefused` or `ConnectionReset`, and the messages were lost.
+- `recv` on a socket that `ConnectedSocket::try_from` made returns the end of an association that had
+  ended before. It could wait for ever.
 - `close` returns when the peer has received everything. If the peer had shut down first, `close`
   returned at once, and the last messages could be lost.
 - `close` goes on after an unread message that is too long. It failed with `InvalidData`.

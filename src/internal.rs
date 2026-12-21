@@ -194,6 +194,10 @@ impl SocketCore {
         sys::request_rcvinfo_internal(fd.as_fd())?;
         let core = Self::from_association(fd)?;
         core.hear_of_the_end()?;
+        if core.association_is_gone() {
+            // Its end came before the subscription: `recv` does not wait for it
+            core.end_reads();
+        }
         Ok(core)
     }
 
@@ -892,13 +896,17 @@ impl SocketCore {
 
     fn set_end(&self, end: End) {
         if self.ends.set(end) {
-            // Nothing more arrives, so nothing would wake the other tasks that wait in
-            // `recv`. Shutting the read side down does: the socket is then readable for
-            // good. It fails with `ENOTCONN` on a socket without an association, after it
-            // has done that.
-            let _ = sys::shutdown_internal(self.as_fd(), std::net::Shutdown::Read);
+            self.end_reads();
         }
         self.io.wake_senders();
+    }
+
+    // Nothing more arrives, so nothing would wake the tasks that wait in `recv`. Shutting the
+    // read side down does: the socket is then readable for good, and gives the end of the
+    // stream after what it holds. It fails with `ENOTCONN` on a socket without an
+    // association, after it has done that.
+    fn end_reads(&self) {
+        let _ = sys::shutdown_internal(self.as_fd(), std::net::Shutdown::Read);
     }
 
     // Linux says that a shutdown for writing is complete in an association change alone,
