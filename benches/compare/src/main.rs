@@ -1,21 +1,19 @@
-//! One loop for oxirush-sctp and for each SCTP crate of crates.io that runs here, over
-//! loopback: what `../compare.sh` times.
+//! One loop for oxirush-sctp and for each other SCTP crate. `../compare.sh` runs it.
 //!
 //! ```sh
 //! compare <implementation> pingpong <octets> <messages>
 //! compare <implementation> stream <octets> <messages> <associations>
 //! ```
 //!
-//! `pingpong` sends a message on one end of an association and receives it on the other, on
-//! one thread, one message at a time. `stream` sends the messages from one task, in turns to
-//! each association, and receives them in a task for each association, on two threads; the
-//! sender keeps at most 4096 messages ahead of the receivers. Every socket has `SCTP_NODELAY`
-//! and a receive buffer of 4 MiB, set on its descriptor, for the crates that have no option
-//! for them. It prints the time a message, the allocations and their octets a message, and
-//! the peak of the resident memory.
+//! - `pingpong` sends and receives one message at a time, on one thread.
+//! - `stream` sends from one task to each association in turn, and receives in a task for each
+//!   association, on two threads.
 //!
-//! The implementations: `oxirush-sctp` (`send` and `recv`), `oxirush-sctp-many` (`send_many` and `recv_many`, 64 a call, `stream` only),
-//! `tokio-sctp` 0.2.0, `async-sctp` 1.0.0, `lksctp` 0.1.0 and `sctp-rs` 0.3.1.
+//! It prints the time, the allocations and the allocated octets of a message, and the peak memory.
+//!
+//! The implementations are `oxirush-sctp` (`send`, `recv`), `oxirush-sctp-many` (`send_many`,
+//! `recv_many`, 64 messages in one call, `stream` only), `tokio-sctp`, `async-sctp`, `lksctp` and
+//! `sctp-rs`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::future::Future;

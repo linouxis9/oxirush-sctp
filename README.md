@@ -4,17 +4,24 @@
 [![Documentation](https://docs.rs/oxirush-sctp/badge.svg)](https://docs.rs/oxirush-sctp)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](COPYRIGHT)
 
-Async SCTP sockets for [Tokio](https://tokio.rs) on Linux, on the kernel's
-SCTP and its sockets API ([RFC 6458](https://www.rfc-editor.org/rfc/rfc6458.html)):
-`send` and `recv` move one whole message, with its stream and its payload
-protocol identifier.
+Async SCTP sockets for [Tokio](https://tokio.rs) on Linux.
+
+- Sockets with one association or with many.
+- Whole messages, with their stream and their payload protocol identifier.
+- Several addresses for each side (multihoming), and notifications.
+- Background tasks that send and receive in batches.
+
+SCTP carries whole messages over an *association*, its word for a connection.
+An association has several *streams*. Messages of one stream arrive in order,
+and a stream does not wait for the others. Each message has a *payload
+protocol identifier* (PPID), a number that says what it contains.
 
 ```rust
 use oxirush_sctp::{NotificationOrData, SendOptions, Socket, SocketToAssociation};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Stream 1, and the payload protocol identifier of NGAP
+    // Stream 1. 60 is the payload protocol identifier of NGAP
     let options = SendOptions::new().stream(1).ppid(60);
 
     let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
@@ -45,8 +52,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Each example shows what it gives with `assert_eq!`, and runs as a test of the crate.
-
 ## Installation
 
 ```toml
@@ -55,20 +60,40 @@ oxirush-sctp = "0.2"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
-The crate has no Cargo feature. It needs Linux 5.0 or later with SCTP,
-which `sudo modprobe sctp` loads, and a Tokio runtime with the I/O driver.
-It reports through its errors and notifications, and logs nothing.
+The crate needs Linux 5.0 and Rust 1.88, or later. It has no Cargo feature.
 
-The minimum supported Rust version is 1.88.
+The protocol runs in the kernel. Load it with `sudo modprobe sctp`: without
+it, `Socket::new_v4` fails with "Protocol not supported".
 
-## An NGAP association, with a writer and a reader
+## Which type to use
 
-[`driver::spawn`](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/driver/)
-gives a socket two tasks. One sends what its `Writer` queues, in batches,
-and serves the associations of an endpoint in turn; the other receives.
-When messages keep waiting in the queue for more than 5 ms, `overload()`
-says that the queue is in overload, and a send then fails at once or waits,
-as `DriverConfig` says.
+| You want | Use |
+|----------|-----|
+| A client | `Socket::connect`, which returns a `ConnectedSocket` |
+| A server with one socket for each association | `Socket::listen`, which returns a `Listener` |
+| All associations on one socket | `Socket::into_endpoint`, which returns a `OneToManyEndpoint` |
+| To send many small messages from several tasks | [`driver::spawn`](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/driver/), with a `ConnectedSocket` or a `OneToManyEndpoint` |
+
+## Good to know
+
+- Small messages can wait 200 ms. Call `options().set_nodelay(true)` to send
+  them at once.
+- A client that is not bound offers every address of the host to its peer.
+  Call `bind` first to offer one address only.
+- If a message is longer than the receive buffer of the peer, it can take
+  seconds, or never arrive. Call `options().set_recv_buffer_size` on the
+  receiver.
+- If you drop a socket before you have read everything, messages that you sent
+  can be lost. Call `close` to close without loss.
+
+## An NGAP association
+
+NGAP is the protocol between a 5G base station (gNB) and the core (AMF).
+[`driver::spawn`](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/driver/) starts two tasks for a socket. You queue
+messages with the `Writer`, and take received messages from the `Reader`.
+
+If messages come faster than the socket can send them, `send` fails with
+`Overloaded`. `DriverConfig` can make it wait instead.
 
 ```rust
 use oxirush_sctp::driver::{self, DriverConfig};
@@ -76,8 +101,7 @@ use oxirush_sctp::{InitParams, NotificationOrData, SendOptions, Socket, SocketTo
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The AMF listens with four streams each way: NGAP has stream 0 for the
-    // messages of no UE, and the others for those of the UEs
+    // The AMF listens, with four streams each way
     let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
     socket.bind("127.0.0.1:0".parse()?)?;
     socket.options().set_nodelay(true)?;
@@ -95,13 +119,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let status = amf.status()?;
     assert_eq!((format!("{:?}", status.state), status.outstreams), ("Established".into(), 4));
 
-    // A writer, which every task that sends can clone, and a reader, for
-    // each side. A writer sends what was queued in batches of 64 at most
+    // Each side gets a writer and a reader
     let (gnb_writer, mut gnb_reader) = driver::spawn(gnb, DriverConfig::default())?;
     let (amf_writer, mut amf_reader) = driver::spawn(amf, DriverConfig::default())?;
 
-    // The gNB: a message of no UE on stream 0, then a thousand messages of
-    // UEs on streams 1 to 3, each with the payload protocol identifier of NGAP
+    // The gNB sends its setup on stream 0, then the messages of 1,000 UEs on
+    // streams 1 to 3. 60 is the payload protocol identifier of NGAP
     let setup = SendOptions::new().stream(0).ppid(60);
     gnb_writer.send(b"NG SETUP REQUEST".to_vec(), setup).await?;
     for ue in 0..1000_u16 {
@@ -109,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gnb_writer.send(ue.to_be_bytes().to_vec(), options).await?;
     }
 
-    // The AMF: each message with its stream, then an answer on stream 0
+    // The AMF counts the messages of each stream, then answers
     let mut streams = [0; 4];
     for _ in 0..1001 {
         if let Some(Ok(NotificationOrData::Data(message))) = amf_reader.recv().await {
@@ -124,21 +147,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(&message.payload[..], b"NG SETUP RESPONSE");
     }
 
-    // What the writer sent and refused, and whether its queue is in overload
+    // The counters of the writer
     let overload = gnb_writer.overload();
     assert_eq!((overload.sent, overload.refused, overload.overloaded), (1001, 0, false));
     Ok(())
 }
 ```
 
-An association carries the messages of its protocol, such as NGAP on the
-streams and with the payload protocol identifier 60 of TS 38.412.
-`examples/server.rs` serves several associations, each in a task of its own.
+[`examples/server.rs`](examples/server.rs) is a server with one task for each
+association.
 
 ## Notifications
 
-`recv` returns the notifications of the events that a socket subscribed
-to, in place of data.
+Subscribe to events, and `recv` returns their notifications.
 
 ```rust
 use oxirush_sctp::{
@@ -147,20 +168,19 @@ use oxirush_sctp::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Subscribe before listening: the accepted associations inherit it
+    // The accepted associations inherit the subscriptions
     let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
     socket.bind("127.0.0.1:0".parse()?)?;
     socket.options().subscribe_events(&[Event::Association, Event::Shutdown])?;
     let listener = socket.listen(5)?;
 
-    // A peer that sends one message and closes its socket
+    // The peer sends one message and closes its socket
     let peer = Socket::new_v4(SocketToAssociation::OneToOne)?;
     let peer = peer.connect(listener.local_addr()?).await?;
     peer.send(b"hello", SendOptions::new()).await?;
     drop(peer);
 
     let (association, _) = listener.accept().await?;
-    // `None` is the end of the association
     let mut seen = Vec::new();
     while let Some(received) = association.recv().await? {
         seen.push(match received {
@@ -187,10 +207,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Event::Address` subscribes to `Notification::PeerAddressChange`, the
-change of state of a path.
-
 ## The end of an association
+
+`recv` returns `None` when the association was shut down, and an error when it
+was aborted or lost. This loop ends with the association:
+`while let Some(received) = association.recv().await? { ... }`.
 
 ```rust
 use oxirush_sctp::{ConnectedSocket, Listener, Socket, SocketToAssociation};
@@ -210,15 +231,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     socket.bind("127.0.0.1:0".parse()?)?;
     let listener = socket.listen(5)?;
 
-    // The peer closes its socket: `None`, at every call from then on
+    // The peer closes its socket: every call returns `None`
     let (association, peer) = connected(&listener).await?;
     drop(peer);
     for _ in 0..2 {
         assert!(association.recv().await?.is_none());
     }
 
-    // The peer aborts, as a socket does that is dropped with a linger of
-    // zero: an error
+    // The peer aborts: every call returns an error
     let (association, peer) = connected(&listener).await?;
     peer.options().set_linger(Some(Duration::ZERO))?;
     drop(peer);
@@ -228,25 +248,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Once an association has ended, every call of `recv` returns `None` if it
-was shut down, or the error if it was aborted or lost. So
-`while let Some(received) = association.recv().await?` ends with the
-association. The documentation lists every way an association ends.
+The [documentation](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/#the-end-of-an-association) lists every case.
 
-To close without loss, `association.close(deadline).await?` shuts the
-association down, reads until the peer answers, and returns what the peer
-still sent. Linux closes a socket that is dropped, and aborts its
-association when a message or a notification was left unread: what the peer
-had not acknowledged is then lost. A `OneToManyEndpoint` learns that an
-association ended from the notifications only.
+`association.close(deadline)` closes without loss. It waits until the peer has
+received everything, and returns the messages that you had not read.
 
 ## Multihoming
 
-`bindx` binds several local addresses, and `connectx` gives several
-addresses of the peer. The addresses of one call share a port. A socket that
-connects without being bound offers the peer every address of the host,
-loopback included: bind the client first, as here, to offer only the
-addresses you chose.
+An association can use several addresses of each side. If a path fails, SCTP
+uses another one. `bindx` binds several local addresses, and `connectx` takes
+several addresses of the peer. All the addresses of one side have the same
+port.
 
 ```rust
 use oxirush_sctp::{BindxFlags, Socket, SocketToAssociation};
@@ -259,7 +271,7 @@ fn ips(addresses: &[SocketAddr]) -> Vec<IpAddr> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // With port 0 the kernel chooses one port for both addresses
+    // With port 0, the kernel chooses one port for both addresses
     let server = Socket::new_v4(SocketToAssociation::OneToOne)?;
     let addresses: [SocketAddr; 2] = ["127.0.0.1:0".parse()?, "127.0.0.2:0".parse()?];
     server.bindx(&addresses, BindxFlags::Add)?;
@@ -280,7 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(ips(&accepted.peer_addrs()?), [one, three]);
     assert_eq!(client.status()?.peer_primary.address.ip(), one);
 
-    // Probe every path each second instead of each 30 seconds
+    // Send a heartbeat on each path every second. The default is every 30 seconds
     for address in client.peer_addrs()? {
         let mut path = client.options().peer_address_params(id, address)?;
         path.heartbeat_interval = Duration::from_secs(1);
@@ -294,22 +306,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Options and status
 
-Every socket type has `options()`. The sockets implement `AsFd` and
-`AsRawFd`, for an option that the crate does not wrap.
-
 ```rust
 use oxirush_sctp::{InitParams, Socket, SocketToAssociation};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // What is set before `listen` or `connect` stays, and the accepted
-    // associations inherit it
+    // The accepted associations inherit the options of the listener
     let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
     socket.bind("127.0.0.1:0".parse()?)?;
     let options = socket.options();
     options.set_nodelay(true)?; // send small messages at once
     options.set_init_params(InitParams::streams(4, 4))?; // four streams each way
-    options.set_max_message_size(64 << 10); // refuse longer received messages
+    options.set_max_message_size(64 << 10); // discard longer messages
     let listener = socket.listen(5)?;
 
     let peer = Socket::new_v4(SocketToAssociation::OneToOne)?;
@@ -326,6 +334,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+For an option that the crate does not have, use the descriptor of the socket:
+every type implements `AsFd`.
+
 ## One socket for many associations
 
 ```rust
@@ -341,7 +352,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peer = peer.connect(endpoint.local_addr()?).await?;
     peer.send(b"ping", SendOptions::new()).await?;
 
-    // A message comes with its association, which the answer names
+    // Answer on the association of the message
     if let NotificationOrData::Data(message) = endpoint.recv().await? {
         assert_eq!(&message.payload[..], b"ping");
         endpoint.send(message.assoc_id, b"pong", SendOptions::new()).await?;
@@ -353,16 +364,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`connect` starts an association without waiting for it, `send_to` sends to
-an address, `shutdown` and `abort` end one association, and `peeloff` moves
-one to a `ConnectedSocket` of its own.
+An endpoint can also start associations (`connect`), end them (`shutdown`,
+`abort`), and move one to its own socket (`peeloff`). To learn that an
+association has ended, subscribe to `Event::Association`.
 
-## Many messages a call
+## Several messages in one call
 
-`send_many` sends a batch, each message with its options, and returns how
-many the socket took: all of them, unless its buffer filled. The kernel puts
-consecutive messages of an association in as few packets as it can.
-`recv_many` returns whole messages, as `recv` does.
+`send_many` and `recv_many` are faster for small messages. The kernel puts
+several messages in one packet.
 
 ```rust
 use oxirush_sctp::{NotificationOrData, SendOptions, Socket, SocketToAssociation};
@@ -376,7 +385,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = client.connect(listener.local_addr()?).await?;
     let (server, _) = listener.accept().await?;
 
-    // Three messages, each with its options, in one system call
+    // `send_many` can take a part of the messages only: send the rest again
     let messages = [
         (&b"one"[..], SendOptions::new().stream(0).ppid(60)),
         (b"two", SendOptions::new().stream(1).ppid(60)),
@@ -387,7 +396,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sent += client.send_many(&messages[sent..]).await?;
     }
 
-    // What has come, 64 messages a call at most
+    // Receive up to 64 messages in one call
     let mut received = Vec::new();
     while received.len() < messages.len() {
         server.recv_many(&mut received, 64).await?;
@@ -405,24 +414,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Limits
 
-- It does not implement SCTP: the protocol runs in the Linux kernel.
-- It runs on Linux alone.
-- It has no SCTP over DTLS, which the data channels of WebRTC use.
-- It does not cover the rest of RFC 6458: among others authentication,
-  partial reliability and stream reconfiguration.
-- The associations of a `OneToManyEndpoint` share the receive buffer of the
-  socket, unless `net.sctp.rcvbuf_policy` is 1: one that fills it makes the
-  others wait. So does a message that comes in parts, longer than a packet
-  or than what the receiver had room for: the messages of the other
-  associations come after its last part. A `Listener` gives each association
-  a socket of its own.
-- They share its send buffer too: unless `net.sctp.sndbuf_policy` is 1,
-  Linux wakes the endpoint once for each of its associations when one of
-  them has data acknowledged. To 100 associations, a message took 34 µs of
-  CPU on loopback, and to one, 11 µs.
-- Now and then Linux stops delivering a message many times longer than the
-  receive buffer: nothing more of it becomes readable, while the sender
-  sends its parts again.
+- Linux only. The crate uses the SCTP of the kernel, and does not implement the
+  protocol.
+- No SCTP over DTLS, which WebRTC uses.
+- No SCTP authentication, partial reliability or stream reconfiguration.
+- The associations of a `OneToManyEndpoint` share its buffers, so one slow
+  peer can block the others. The kernel settings `net.sctp.rcvbuf_policy=1` and
+  `net.sctp.sndbuf_policy=1` give each association its own space.
+- An endpoint that sends to many associations is slower: a message takes 34 µs
+  of CPU with 100 associations, and 11 µs with one.
+  `net.sctp.sndbuf_policy=1` avoids this too.
 
 ## Performance
 
@@ -431,26 +432,23 @@ interface, at ea7c778 on 2026-10-18:
 
 | | `send` and `recv` | `send_many` and `recv_many` |
 |---|---|---|
-| A message of 200 octets sent and received, one at a time, on one thread | 8.0 µs | |
-| A message of 64 KiB, the same | 35 µs | |
-| Messages of 200 octets from one task to another, on two threads | 163,000 a second, 11 µs each | 377,000 a second, 4.2 µs each |
-| The same from 1,000 connected sockets to one endpoint | 185,000 a second, 10 µs each | 349,000 a second, 4.5 µs each |
-| The same from one endpoint to 100 associations, held back by Linux ([Limits](#limits)) | 54,000 a second, 34 µs each | 56,000 a second, 33 µs each |
+| Messages of 200 octets, one at a time, on one thread | 8.0 µs | |
+| Messages of 64 KiB, one at a time, on one thread | 35 µs | |
+| Messages of 200 octets, one association, two threads | 163,000 a second, 11 µs each | 377,000 a second, 4.2 µs each |
+| Messages of 200 octets, 1,000 connected sockets to one endpoint | 185,000 a second, 10 µs each | 349,000 a second, 4.5 µs each |
+| Messages of 200 octets, one endpoint to 100 associations (see [Limits](#limits)) | 54,000 a second, 34 µs each | 56,000 a second, 33 µs each |
 
-A time per message is the CPU time of the process, the kernel's work for the
-loopback interface included. Without `options().set_nodelay(true)` a small
-message can wait 200 ms for the acknowledgement of the one before it. The
-[driver](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/driver/) carries
-what `send_many` carries. [`benches/`](benches/README.md) has the
-benchmarks, the method and how to profile.
+The time of a message is the CPU time of the process, with the work of the
+kernel. The [driver](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/driver/)
+is about as fast as `send_many`. [`benches/`](benches/README.md) has all the
+figures and the commands.
 
 ### Against other implementations
 
-The same loops, at ea7c778 on cores 2 and 3 of the same machine, for a
-program in C on the kernel's sockets and the SCTP crates of crates.io that
-run here: tokio-sctp 0.2.0, async-sctp 1.0.0, lksctp 0.1.0 and sctp-rs
-0.3.1. A ratio is the time of the other implementation over this crate's,
-and "about the same" is within 10 %:
+The same machine and the same build, against a C program and four crates:
+tokio-sctp 0.2.0, async-sctp 1.0.0, lksctp 0.1.0 and sctp-rs 0.3.1. A ratio
+below 1 means that the other implementation is faster. "About the same" means
+within 10 %.
 
 | Loop, 200 octets | This crate | Other / this crate |
 |---|---|---|
@@ -458,11 +456,7 @@ and "about the same" is within 10 %:
 | One association, two threads | 7,118 ns | C and the four crates: about the same |
 | The same, 64 messages a call (`send_many`, `recv_many`) | 2,713 ns | C with `sendmmsg` and `recvmmsg`: 0.84x |
 
-With one message a call, the kernel takes most of the time.
-[`benches/`](benches/README.md#against-other-implementations) has every
-figure, with cycles, instructions, allocations and peak memory, and the rows
-for 16 KiB and 100 associations. `benches/compare.sh` builds and runs them
-all:
+The kernel takes most of the time. To run the comparison:
 
 ```sh
 CPUS=2,3 ROUNDS=3 benches/compare.sh
@@ -475,31 +469,27 @@ sudo modprobe sctp
 cargo test
 ```
 
-The tests open associations over the loopback interface. CI runs four
-`cargo fuzz` targets for a minute each, and an hour each day: what the
-kernel hands over is read without a panic and within its octets. Each Rust
-block of this page checks what it gives with `assert_eq!`, and runs as a
-documentation test of the crate.
+The tests use the loopback interface. CI also fuzzes the code that reads what
+the kernel returns.
 
-[The documentation](https://docs.rs/oxirush-sctp) has the terms, the
-sections of RFC 6458 that the crate covers, the socket types, and the rules
-of `send` and `recv`.
+## Contributing
 
-A pull request comes with a test for what it changes. Sign off your commits
-(`git commit -s`): by contributing you agree to the [Developer Certificate
-of Origin](https://developercertificate.org/). [SECURITY.md](SECURITY.md)
-says how to report a vulnerability.
+Add a test for what you change, and sign off your commits (`git commit -s`).
+By contributing you agree to the
+[Developer Certificate of Origin](https://developercertificate.org/). To report
+a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## The OxiRush family
 
-- [oxirush-utils](https://github.com/linouxis9/oxirush-utils): the 3GPP identities, and the JSON tree with its paths that the others share.
-- [oxirush-aper](https://github.com/linouxis9/oxirush-aper): aligned PER, the runtime of the NGAP and S1AP codecs.
-- [oxirush-nas](https://github.com/linouxis9/oxirush-nas): the NAS messages of 5GS and EPS.
-- [oxirush-security](https://github.com/linouxis9/oxirush-security): NAS security, AKA and the derivation of keys.
+- [oxirush-utils](https://github.com/linouxis9/oxirush-utils): 3GPP identities and JSON trees.
+- [oxirush-aper](https://github.com/linouxis9/oxirush-aper): the aligned PER codec of NGAP and S1AP.
+- [oxirush-nas](https://github.com/linouxis9/oxirush-nas): the NAS messages of 5G and 4G.
+- [oxirush-security](https://github.com/linouxis9/oxirush-security): NAS security, AKA and key derivation.
 - [oxirush-ngap](https://github.com/linouxis9/oxirush-ngap): NGAP, between a gNB and an AMF.
 - [oxirush-s1ap](https://github.com/linouxis9/oxirush-s1ap): S1AP, between an eNB and an MME.
-- [oxirush-gtp-u](https://github.com/linouxis9/oxirush-gtp-u): GTP-U tunnels, with a test UPF.
-- [oxirush-sctp](https://github.com/linouxis9/oxirush-sctp): SCTP sockets, which carry NGAP and S1AP.
+- [oxirush-gtp-u](https://github.com/linouxis9/oxirush-gtp-u): GTP-U tunnels and a test UPF.
+- [oxirush-pfcp](https://github.com/linouxis9/oxirush-pfcp): PFCP, between an SMF and a UPF.
+- [oxirush-sctp](https://github.com/linouxis9/oxirush-sctp): SCTP sockets for NGAP and S1AP.
 
 ## License
 

@@ -1,4 +1,4 @@
-//! Borrowed configuration shared by every SCTP socket role.
+//! `SocketOptions`: the options of every type of socket.
 use crate::consts::*;
 use crate::internal::SocketCore;
 use crate::internal::sys::{self, SOL_SCTP};
@@ -14,11 +14,15 @@ use os_socketaddr::OsSocketAddr;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 
-/// A configuration view borrowing its socket, listener, association or endpoint.
+/// The options of a socket.
 ///
-/// Kernel options and the receive limit belong to the underlying socket. Moving a socket into
-/// a listener, association or endpoint preserves them; accepted and peeled-off associations
-/// inherit the receive limit. Association IDs are ignored by Linux on one-to-one sockets.
+/// Every type of socket returns it from `options()`. Associations that a
+/// [`Listener`][crate::Listener] accepts inherit the options of the listener.
+///
+/// Some options belong to one association. For those, the ID 0 means the defaults for new
+/// associations. A one-to-one socket ignores the ID.
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -42,16 +46,23 @@ pub struct SocketOptions<'a> {
 }
 
 impl SocketOptions<'_> {
-    /// Subscribe to events, on every association of the socket and on those to come: the
-    /// associations that a listener accepts inherit its subscriptions. The first event that
-    /// the kernel refuses is the error, which names it.
+    /// Subscribes to events. `recv` then returns their notifications.
+    ///
+    /// This applies to the current associations of the socket and to later ones. Subscribe before
+    /// `listen` or `connect` to miss no event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the event, if the kernel refuses one.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> std::io::Result<()> {
     /// use oxirush_sctp::{Event, Socket, SocketToAssociation};
     ///
-    /// // Before listening: the accepted associations inherit it
+    /// // The accepted associations inherit the subscription
     /// let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
     /// let events = [Event::Association, Event::Shutdown];
     /// socket.options().subscribe_events(&events)?;
@@ -62,21 +73,23 @@ impl SocketOptions<'_> {
         self.core.subscribe_events(events, true)
     }
 
-    /// Unsubscribe from events, as [`subscribe_events`][Self::subscribe_events] subscribes.
+    /// Unsubscribes from events.
     pub fn unsubscribe_events(&self, events: &[Event]) -> std::io::Result<()> {
         self.core.subscribe_events(events, false)
     }
 
-    /// Set the streams, the attempts and the timeout of the INIT of the associations that
-    /// start after this call (`SCTP_INITMSG`). A zero leaves that value unchanged; by default
-    /// Linux opens ten outgoing streams.
+    /// Sets the number of streams, and how often a connection is tried.
+    ///
+    /// It applies to associations that start after this call. A value of 0 leaves the current value.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> std::io::Result<()> {
     /// use oxirush_sctp::{InitParams, Socket, SocketToAssociation};
     ///
-    /// // Four streams each way, as an NGAP node with three streams for its UEs asks
+    /// // Ask for four streams each way
     /// let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
     /// socket.options().set_init_params(InitParams::streams(4, 4))?;
     /// # Ok(())
@@ -92,7 +105,7 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_INITMSG, &init)
     }
 
-    /// What the associations that start from now on start with.
+    /// Returns the values that [`set_init_params`][Self::set_init_params] sets.
     pub fn init_params(&self) -> std::io::Result<InitParams> {
         let empty = InitMsg {
             ostreams: 0,
@@ -110,13 +123,15 @@ impl SocketOptions<'_> {
         })
     }
 
-    /// Send small messages as soon as congestion permits, without Nagle-like bundling delays.
-    /// Linux accepted and peeled-off sockets inherit this setting.
+    /// Sends small messages at once (`SCTP_NODELAY`).
+    ///
+    /// This is off by default: a small message can then wait 200 ms for the acknowledgement of the one
+    /// before it. Accepted and peeled-off sockets inherit the option.
     pub fn set_nodelay(&self, on: bool) -> std::io::Result<()> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_NODELAY, &libc::c_int::from(on))
     }
 
-    /// Whether `SCTP_NODELAY` is enabled.
+    /// Returns whether small messages are sent at once.
     pub fn nodelay(&self) -> std::io::Result<bool> {
         // Safety: every value is a valid `c_int`.
         let nodelay: libc::c_int =
@@ -124,8 +139,14 @@ impl SocketOptions<'_> {
         Ok(nodelay != 0)
     }
 
-    /// Choose graceful close (`None`) or abort on close (`Some(Duration::ZERO)`). Positive
-    /// durations are rejected because Linux can block close even on a nonblocking socket.
+    /// Chooses what happens when the socket is dropped.
+    ///
+    /// With `None`, the default, Linux shuts the association down, or aborts it if you have not read
+    /// everything. With `Some(Duration::ZERO)`, it aborts the association.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for any other duration, because the drop would block the thread.
     pub fn set_linger(&self, linger: Option<std::time::Duration>) -> std::io::Result<()> {
         if linger.is_some_and(|duration| !duration.is_zero()) {
             return Err(std::io::Error::new(
@@ -140,7 +161,7 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), libc::SOL_SOCKET, libc::SO_LINGER, &value)
     }
 
-    /// Set association retransmission timeouts, or socket defaults when the ID is zero.
+    /// Sets the retransmission timeouts.
     pub fn set_rto_info(&self, info: RtoInfo) -> std::io::Result<()> {
         let wire = RtoInfoWire {
             assoc_id: info.assoc_id,
@@ -151,7 +172,7 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_RTOINFO, &wire)
     }
 
-    /// Query association retransmission timeouts, or socket defaults when the ID is zero.
+    /// Returns the retransmission timeouts.
     pub fn rto_info(&self, assoc_id: AssociationId) -> std::io::Result<RtoInfo> {
         let wire = RtoInfoWire {
             assoc_id,
@@ -167,13 +188,13 @@ impl SocketOptions<'_> {
         })
     }
 
-    /// Permit rebinding local addresses when Linux SCTP socket rules allow it.
+    /// Lets several sockets bind to the same address while none of them listens (`SO_REUSEADDR`).
     pub fn set_reuseaddr(&self, on: bool) -> std::io::Result<()> {
         let on = libc::c_int::from(on);
         sys::setsockopt(self.fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, &on)
     }
 
-    /// Whether `SO_REUSEADDR` is enabled.
+    /// Returns whether `SO_REUSEADDR` is on.
     pub fn reuseaddr(&self) -> std::io::Result<bool> {
         // Safety: every value is a valid `c_int`.
         let on: libc::c_int =
@@ -181,7 +202,7 @@ impl SocketOptions<'_> {
         Ok(on != 0)
     }
 
-    /// Query heartbeat and retransmission settings for a peer path.
+    /// Returns the heartbeat and the retransmission limit of a path to the peer.
     pub fn peer_address_params(
         &self,
         assoc_id: AssociationId,
@@ -202,7 +223,14 @@ impl SocketOptions<'_> {
         })
     }
 
-    /// Change heartbeat and retransmission settings, preserving unrelated path settings.
+    /// Sets the heartbeat and the retransmission limit of a path to the peer.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the heartbeat interval is not a whole number of milliseconds, or is longer than
+    /// `u32::MAX` milliseconds.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -216,7 +244,7 @@ impl SocketOptions<'_> {
     /// # let id = client.status()?.assoc_id;
     /// use std::time::Duration;
     ///
-    /// // A heartbeat on the path to the peer each second, where Linux sends one each 30
+    /// // Send a heartbeat every second. The default is every 30 seconds
     /// let address = client.peer_addrs()?[0];
     /// let mut path = client.options().peer_address_params(id, address)?;
     /// path.heartbeat_interval = Duration::from_secs(1);
@@ -249,10 +277,9 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_PEER_ADDR_PARAMS, &value)
     }
 
-    /// The state, the congestion window, the smoothed round trip, the retransmission timeout
-    /// and the MTU of the path to `address`, one of the peer's addresses of association
-    /// `assoc_id` (`SCTP_GET_PEER_ADDR_INFO`); a one-to-one socket ignores the association.
-    /// [`ConnectedSocket::paths`][crate::ConnectedSocket::paths] reads every path.
+    /// Returns the state of the path to one address of the peer.
+    ///
+    /// [`ConnectedSocket::paths`][crate::ConnectedSocket::paths] returns every path.
     pub fn peer_address_info(
         &self,
         assoc_id: AssociationId,
@@ -275,7 +302,7 @@ impl SocketOptions<'_> {
         value.try_into()
     }
 
-    /// Request an immediate heartbeat on a peer path.
+    /// Sends a heartbeat to an address of the peer now.
     pub fn request_heartbeat(
         &self,
         assoc_id: AssociationId,
@@ -287,9 +314,8 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_PEER_ADDR_PARAMS, &value)
     }
 
-    /// The parameters of an association, or the defaults of the socket when the ID is zero
-    /// (`SCTP_ASSOCINFO`): the retransmissions after which an association is lost, and the
-    /// life of a cookie.
+    /// Returns the retransmission limit of an association, its receive windows and the lifetime of its
+    /// cookie.
     pub fn association_params(
         &self,
         assoc_id: AssociationId,
@@ -310,10 +336,8 @@ impl SocketOptions<'_> {
         })
     }
 
-    /// Read the statistics of an association (`SCTP_GET_ASSOC_STATS`): the
-    /// chunks it retransmitted, the gaps and duplicates it saw, the packets
-    /// and SACKs it exchanged, and its highest retransmission timeout. For
-    /// the association of a One-to-one socket the ID is ignored.
+    /// Returns the statistics of an association, such as the number of packets and of retransmitted
+    /// chunks.
     pub fn association_stats(&self, assoc_id: AssociationId) -> std::io::Result<AssociationStats> {
         let wire = AssocStatsWire {
             assoc_id,
@@ -336,8 +360,9 @@ impl SocketOptions<'_> {
         })
     }
 
-    /// Change the retransmission limit of an association and the life of its cookie. A zero
-    /// leaves a value as it is. Linux refuses a limit above the sum of the limits of the
+    /// Sets the retransmission limit of an association and the lifetime of its cookie.
+    ///
+    /// A value of 0 leaves the current value. Linux refuses a limit above the sum of the limits of the
     /// paths ([`PeerAddressParams::path_max_retrans`]).
     pub fn set_association_params(&self, params: AssociationParams) -> std::io::Result<()> {
         // The numbers that Linux only reports are zero: it leaves them as they are
@@ -350,7 +375,7 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_ASSOCINFO, &wire)
     }
 
-    /// How long an acknowledgement may wait (`SCTP_DELAYED_SACK`).
+    /// Returns how long an acknowledgement can wait.
     pub fn sack_info(&self, assoc_id: AssociationId) -> std::io::Result<SackInfo> {
         let wire = SackInfoWire {
             assoc_id,
@@ -365,9 +390,7 @@ impl SocketOptions<'_> {
         })
     }
 
-    /// Change how long an acknowledgement may wait, in milliseconds, and after how many
-    /// packets one is sent at once. A zero leaves a value as it is, and a frequency of 1
-    /// turns the delay off.
+    /// Sets how long an acknowledgement can wait.
     pub fn set_sack_info(&self, info: SackInfo) -> std::io::Result<()> {
         let wire = SackInfoWire {
             assoc_id: info.assoc_id,
@@ -377,9 +400,10 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_DELAYED_SACK, &wire)
     }
 
-    /// Send to this address of the peer from now on (`SCTP_PRIMARY_ADDR`). It is one of
-    /// [`peer_addrs`][crate::ConnectedSocket::peer_addrs]; a one-to-one socket ignores the
-    /// association ID.
+    /// Chooses the address of the peer to send to.
+    ///
+    /// It must be one of [`peer_addrs`][crate::ConnectedSocket::peer_addrs]. The other addresses are
+    /// used if this one fails.
     pub fn set_primary_address(
         &self,
         assoc_id: AssociationId,
@@ -394,9 +418,13 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), SOL_SCTP, SCTP_PRIMARY_ADDR, &wire)
     }
 
-    /// Mark what the socket sends with a DSCP, 0 to 63, for IPv4 and for IPv6: 46 is
-    /// expedited forwarding. Set it before `connect` or `listen` for the first packets to
-    /// have it.
+    /// Sets the DSCP of the packets, from 0 to 63. For example, 46 is expedited forwarding.
+    ///
+    /// Set it before `connect` or `listen`, so that the first packets have it.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the value is above 63.
     pub fn set_dscp(&self, dscp: u8) -> std::io::Result<()> {
         if dscp > 63 {
             return Err(std::io::Error::new(
@@ -413,7 +441,7 @@ impl SocketOptions<'_> {
         sys::setsockopt(self.fd(), libc::IPPROTO_IP, libc::IP_TOS, &class)
     }
 
-    /// The DSCP that the socket sends with.
+    /// Returns the DSCP of the packets.
     pub fn dscp(&self) -> std::io::Result<u8> {
         let (level, name) = if sys::socket_domain(self.fd())? == libc::AF_INET6 {
             (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
@@ -425,37 +453,40 @@ impl SocketOptions<'_> {
         Ok((class >> 2) as u8 & 0x3f)
     }
 
-    /// Ask for a send buffer of this many octets (`SO_SNDBUF`). Linux gives twice the
-    /// number, up to `net.core.wmem_max`, and [`send_buffer_size`][Self::send_buffer_size]
-    /// reports what it gave. A message must fit in it.
+    /// Sets the size of the send buffer, in octets (`SO_SNDBUF`).
+    ///
+    /// A message must fit in this buffer. Linux doubles the value, and limits it to twice
+    /// `net.core.wmem_max`. [`send_buffer_size`][Self::send_buffer_size] returns the actual size.
     pub fn set_send_buffer_size(&self, octets: usize) -> std::io::Result<()> {
         self.set_buffer_size(libc::SO_SNDBUF, octets)
     }
 
-    /// The size of the send buffer, in octets.
+    /// Returns the size of the send buffer, in octets.
     pub fn send_buffer_size(&self) -> std::io::Result<usize> {
         self.buffer_size(libc::SO_SNDBUF)
     }
 
-    /// Ask for a receive buffer of this many octets (`SO_RCVBUF`). Linux gives twice the
-    /// number, up to `net.core.rmem_max`.
+    /// Sets the size of the receive buffer, in octets (`SO_RCVBUF`).
+    ///
+    /// Make it at least as large as the longest message that you expect. A longer message can take
+    /// seconds, or never arrive. Linux doubles the value, and limits it to twice `net.core.rmem_max`.
     pub fn set_recv_buffer_size(&self, octets: usize) -> std::io::Result<()> {
         self.set_buffer_size(libc::SO_RCVBUF, octets)
     }
 
-    /// The size of the receive buffer, in octets.
+    /// Returns the size of the receive buffer, in octets.
     pub fn recv_buffer_size(&self) -> std::io::Result<usize> {
         self.buffer_size(libc::SO_RCVBUF)
     }
 
-    /// Set the largest complete message returned by `recv` (4 MiB by default). Longer records
-    /// are drained and reported as `InvalidData`; the next call starts at the next record. A
-    /// notification is never discarded.
+    /// Sets the maximum size of a received message, in octets. The default is 4 MiB.
+    ///
+    /// A longer message is discarded, and `recv` returns an `InvalidData` error.
     pub fn set_max_message_size(&self, octets: usize) {
         self.core.set_max_message_size(octets);
     }
 
-    /// The current complete-message limit.
+    /// Returns the maximum size of a received message, in octets.
     pub fn max_message_size(&self) -> usize {
         self.core.max_message_size()
     }

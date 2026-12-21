@@ -1,15 +1,20 @@
-//! Async SCTP sockets for [Tokio](https://tokio.rs) on Linux, over the SCTP
-//! of the kernel and its sockets API
-//! ([RFC 6458](https://www.rfc-editor.org/rfc/rfc6458.html)). `send` and
-//! `recv` move one whole message, with its stream and its payload protocol
-//! identifier.
+//! Async SCTP sockets for [Tokio](https://tokio.rs) on Linux.
+//!
+//! SCTP carries whole messages over an *association*, its word for a connection. An association has
+//! several *streams*. Messages of one stream arrive in order, and a stream does not wait for the
+//! others. Each message has a *payload protocol identifier* (PPID), a number that says what it
+//! contains. For example, 60 is NGAP.
+//!
+//! The protocol runs in the Linux kernel. Load it with `sudo modprobe sctp`.
+//!
+//! # Examples
 //!
 //! ```rust
 //! use oxirush_sctp::{NotificationOrData, SendOptions, Socket, SocketToAssociation};
 //!
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Stream 1, and the payload protocol identifier of NGAP
+//!     // Stream 1. 60 is the payload protocol identifier of NGAP
 //!     let options = SendOptions::new().stream(1).ppid(60);
 //!
 //!     let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
@@ -40,227 +45,99 @@
 //! }
 //! ```
 //!
-//! # Tasks
+//! The [README](https://github.com/linouxis9/oxirush-sctp#readme) has more examples.
 //!
-//! The [README](https://github.com/linouxis9/oxirush-sctp#readme) has a
-//! program for each, with what it gives.
+//! # Which type to use
 //!
-//! | Task | Items |
-//! |------|-------|
-//! | An NGAP association, with a writer and a reader | [`driver::spawn`], [`driver::DriverConfig`], [`driver::Writer::overload`], [`InitParams`] |
-//! | Notifications | [`SocketOptions::subscribe_events`], [`Event`], [`Notification`] |
-//! | The end of an association | [`ConnectedSocket::recv`], [`ConnectedSocket::close`] |
-//! | Multihoming | [`Socket::bindx`], [`Socket::connectx`], [`SocketOptions::set_peer_address_params`] |
-//! | Options and status | [`SocketOptions`], [`ConnectedSocket::status`] |
-//! | One socket for many associations | [`Socket::into_endpoint`], [`OneToManyEndpoint`], [`OneToManyEndpoint::peeloff`] |
-//! | Many messages a call | [`ConnectedSocket::send_many`], [`ConnectedSocket::recv_many`] |
+//! Create a [`Socket`], set its [`options`][Socket::options], and turn it into one of these:
 //!
-//! # Socket types
+//! | You want | Use |
+//! |----------|-----|
+//! | A client | [`Socket::connect`], which returns a [`ConnectedSocket`] |
+//! | A server with one socket for each association | [`Socket::listen`], which returns a [`Listener`] |
+//! | All associations on one socket | [`Socket::into_endpoint`], which returns a [`OneToManyEndpoint`] |
 //!
-//! | Type | Comes from | Does |
-//! | --- | --- | --- |
-//! | [`Socket`] | `Socket::new_v4`, `Socket::new_v6` | binds, then becomes one of the next three |
-//! | [`Listener`] | `Socket::listen` | accepts associations |
-//! | [`ConnectedSocket`] | `Socket::connect`, `Socket::connectx`, `Listener::accept`, `OneToManyEndpoint::peeloff` | sends and receives on one association |
-//! | [`OneToManyEndpoint`] | `Socket::into_endpoint` | sends and receives on many associations |
-//! | [`SocketOptions`] | `options()` on the four above | reads and sets options |
+//! If several tasks send many small messages, give the socket to a [`driver`]. It sends them in
+//! batches.
 //!
-//! Every socket type has `options()`. What is set before `listen` or `connect`
-//! stays, and accepted associations inherit it: subscribe to events before
-//! listening.
+//! # Good to know
 //!
-//! On a one-to-many socket, `connect` starts an association without waiting
-//! for it: subscribe to `Event::Association` to learn whether it came up.
-//! `send_to` sends to an address, and starts an association if there is none.
-//! `shutdown` and `abort` end one association, and `peeloff` moves one to a
-//! [`ConnectedSocket`] of its own. The parts of a message come one after the
-//! other: while a long message of one association comes in parts, the
-//! messages of the others wait.
-//!
-//! `bindx` binds several local addresses and `connectx` gives several
-//! addresses of the peer. The addresses of one call share a port, which the
-//! kernel chooses for port 0. Subscribe to `Event::Address` to receive a
-//! `Notification::PeerAddressChange` when a path changes state.
-//! `options().peer_address_params`, `set_peer_address_params` and
-//! `request_heartbeat` read and set the heartbeat and the retransmission limit
-//! of a path.
-//!
-//! # Messages
-//!
-//! - `recv` returns a whole message, however many reads it takes. A dropped
-//!   `recv` future loses nothing: the next call continues the message.
-//! - A received message longer than `options().max_message_size()`, 4 MiB by
-//!   default, is discarded and reported as an `InvalidData` error. The next
-//!   `recv` returns the message after it. A notification is never discarded.
-//! - `poll_recv`, `poll_send`, `poll_send_to` and
-//!   `poll_accept` are the calls as polls, for a `Stream` or a future of a
-//!   program's own: they wait for the socket to be readable or writable, and end
-//!   and fail as the async calls do. A one-to-one socket subscribes to its
-//!   association changes for itself, so that the end of its association makes
-//!   it readable, and passes them on only to a caller that subscribes to them.
-//! - `send` waits for room in the send buffer. A dropped `send` future has
-//!   sent nothing.
-//! - `send_many` and `recv_many` move a batch with one `sendmmsg` or
-//!   `recvmmsg`. `send_many` returns how many messages the socket took, a
-//!   prefix of the batch; the kernel puts the messages of an association
-//!   that follow one another in as few packets as it can (`MSG_MORE`), and
-//!   holds none back past the call. `recv_many` returns whole messages, as
-//!   `recv` does. [`driver`] runs them in a task each.
-//! - A message shorter than a packet, sent while the one before it is not
-//!   acknowledged, waits for that acknowledgement, which the peer may delay by
-//!   200 ms: SCTP gathers small messages as TCP does. With
-//!   `options().set_nodelay(true)` it leaves at once. The ping-pong of the
-//!   README takes 200 ms a message without it, and 8.0 µs with it.
-//! - A received message holds the memory of its octets and no more.
-//! - A message longer than the receive buffer of its receiver (`SO_RCVBUF`)
-//!   takes seconds: Linux carried 1 MB in 2.7 s with the default buffers, as
-//!   a program in C does, and now and then stops delivering one that is many
-//!   times longer, nothing more of it readable while the sender sends its
-//!   parts again. `options().set_recv_buffer_size` to the longest message
-//!   avoids both.
-//! - A sent message must fit in the send buffer (`SO_SNDBUF`): a longer one
-//!   is `InvalidInput`, as are an empty one and a stream that the
-//!   association does not have: the error says which.
-//! - A [`ReceivedData`] has the stream, the payload protocol identifier and
-//!   the association of its message, from the receive information
-//!   (`SCTP_RCVINFO`) that every socket requests.
+//! - Small messages can wait 200 ms. Call [`set_nodelay(true)`][SocketOptions::set_nodelay] to send
+//!   them at once.
+//! - A client that is not bound offers every address of the host to its peer. Call [`Socket::bind`]
+//!   first to offer one address only.
+//! - A message must fit in the send buffer. If a message is longer than the receive buffer of the
+//!   peer, it can take seconds, or never arrive. [`SocketOptions`] changes the size of both
+//!   buffers.
+//! - A received message longer than 4 MiB is discarded, and `recv` returns an `InvalidData` error.
+//!   [`set_max_message_size`][SocketOptions::set_max_message_size] changes the limit.
+//! - If you drop a socket before you have read everything, messages that you sent can be lost.
+//!   [`ConnectedSocket::close`] closes without loss.
 //!
 //! # The end of an association
 //!
-//! On a [`ConnectedSocket`], `recv` returns `None` for an association that was
-//! shut down and an error for one that was aborted or lost:
+//! On a [`ConnectedSocket`], every call after the end returns the same result:
+//!
+//! | What happened | `recv` | `send` |
+//! |---------------|--------|--------|
+//! | The peer closed or shut down | the last messages, then `None` | `BrokenPipe` |
+//! | The peer aborted | `ConnectionReset` | `ConnectionReset` |
+//! | The peer no longer answers | `TimedOut` | `TimedOut` |
+//! | You called `shutdown(Shutdown::Write)` | the last messages, then `None` | `BrokenPipe` |
+//! | You called `shutdown(Shutdown::Read)` | `None` | still works |
+//! | You called `shutdown(Shutdown::Both)` | `None` | `BrokenPipe` |
+//!
+//! This loop reads until the peer closes:
 //!
 //! ```no_run
 //! # async fn serve(association: oxirush_sctp::ConnectedSocket) -> std::io::Result<()> {
 //! while let Some(received) = association.recv().await? {
 //!     println!("{received:?}");
 //! }
-//! // The peer has closed, or this side has shut the association down
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! Linux reports the end once, to the call that happens to be there. The crate
-//! records it wherever it learns of it, in `recv`, in `send` or in a
-//! notification, and every later call returns it at once: none waits.
+//! A [`OneToManyEndpoint`] has no such end. Subscribe to [`Event::Association`] to learn when one
+//! of its associations ends.
 //!
-//! | What happened | `recv` returns, at each call | `send` returns, at each call | Notifications, when subscribed |
-//! | --- | --- | --- | --- |
-//! | The peer closed its socket or shut the association down | what the peer had sent, then `None` | `BrokenPipe` | `Shutdown`, then `AssociationChange` with `ShutdownComplete` |
-//! | The peer aborted, or was dropped with a message that it had not read | `ConnectionReset` | `ConnectionReset` | `AssociationChange` with `CommLost`, before the error |
-//! | The peer was lost: nothing was acknowledged up to the retransmission limit | `TimedOut` | `TimedOut` | `AssociationChange` with `CommLost`, before the error |
-//! | This side called `shutdown(Shutdown::Write)` | what the peer had still sent, then `None` once the peer has answered | `BrokenPipe`, from the call on | `AssociationChange` with `ShutdownComplete` |
-//! | This side called `shutdown(Shutdown::Read)` | `None`, from the call on | sends: the association lives | none |
-//! | This side called `shutdown(Shutdown::Both)` | `None`, from the call on | `BrokenPipe`, from the call on | `AssociationChange` with `ShutdownComplete` |
-//! | `connect` failed | nothing: `connect` returns the error, such as `ConnectionRefused` or `TimedOut`, and has consumed the socket | | |
+//! # The C API
 //!
-//! Each row is the same whichever call learns of the end first: a `send` that
-//! takes the error of an abort leaves it for `recv`, which first returns what
-//! the kernel still holds of the association. A [`OneToManyEndpoint`] learns of
-//! the end of an association from the notifications only.
+//! This table is for readers who know the sockets API of SCTP ([RFC
+//! 6458](https://www.rfc-editor.org/rfc/rfc6458.html)).
 //!
-//! `close(deadline)` on a [`ConnectedSocket`] loses nothing that was sent: it
-//! shuts the association down for writing, reads until the peer has answered
-//! and returns the messages that the peer had still sent. A dropped socket is
-//! closed by Linux, which shuts the association down in the background when
-//! everything that it received was read, and aborts it when a message or a
-//! notification was not: what this side had sent and the peer had not
-//! acknowledged is then lost. With `options().set_linger(Some(Duration::ZERO))`
-//! a drop always aborts, as `abort` does at once. Other durations are refused,
-//! because closing would then block the runtime.
+//! | C | This crate |
+//! |---|------------|
+//! | `sctp_bindx`, `sctp_connectx`, `sctp_peeloff` | [`Socket::bindx`], [`Socket::connectx`], [`OneToManyEndpoint::peeloff`] |
+//! | `sctp_getpaddrs`, `sctp_getladdrs` | `peer_addrs`, `local_addrs` |
+//! | `SCTP_SNDINFO`, `SCTP_RCVINFO` | [`SendOptions`], [`ReceivedData`] |
+//! | `SCTP_EVENT` | [`subscribe_events`][SocketOptions::subscribe_events], [`Event`], [`Notification`] |
+//! | `SCTP_INITMSG` | [`set_init_params`][SocketOptions::set_init_params] |
+//! | `SCTP_NODELAY` | [`set_nodelay`][SocketOptions::set_nodelay] |
+//! | `SCTP_RTOINFO` | [`set_rto_info`][SocketOptions::set_rto_info] |
+//! | `SCTP_ASSOCINFO` | [`set_association_params`][SocketOptions::set_association_params] |
+//! | `SCTP_DELAYED_SACK` | [`set_sack_info`][SocketOptions::set_sack_info] |
+//! | `SCTP_PRIMARY_ADDR` | [`set_primary_address`][SocketOptions::set_primary_address] |
+//! | `SCTP_PEER_ADDR_PARAMS` | [`set_peer_address_params`][SocketOptions::set_peer_address_params], [`request_heartbeat`][SocketOptions::request_heartbeat] |
+//! | `SCTP_GET_PEER_ADDR_INFO` | `paths`, [`peer_address_info`][SocketOptions::peer_address_info] |
+//! | `SCTP_STATUS` | `status` |
+//! | `SCTP_GET_ASSOC_STATS` | [`association_stats`][SocketOptions::association_stats] |
+//! | `SO_LINGER`, `SO_REUSEADDR` | [`set_linger`][SocketOptions::set_linger], [`set_reuseaddr`][SocketOptions::set_reuseaddr] |
+//! | `SO_SNDBUF`, `SO_RCVBUF` | [`set_send_buffer_size`][SocketOptions::set_send_buffer_size], [`set_recv_buffer_size`][SocketOptions::set_recv_buffer_size] |
+//! | `IP_TOS`, `IPV6_TCLASS` | [`set_dscp`][SocketOptions::set_dscp] |
 //!
-//! # Payload protocol identifiers
-//!
-//! A payload protocol identifier is a plain number in every call and in every
-//! value: 60 is NGAP, in `SendOptions::ppid`, `SendFailure::ppid` and
-//! `ReceivedData::ppid`. The crate converts
-//! it to the network byte order that the kernel carries.
-//!
-//! # Addresses
-//!
-//! A socket that connects without being bound offers the peer every address
-//! of the host, loopback and the others: the peer may then send to any of
-//! them. `bind` or `bindx` before `connect` to offer what was chosen:
-//!
-//! ```
-//! # #[tokio::main(flavor = "current_thread")]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use oxirush_sctp::{Socket, SocketToAssociation};
-//! # let listener = Socket::new_v4(SocketToAssociation::OneToOne)?;
-//! # listener.bind("127.0.0.1:0".parse()?)?;
-//! # let listener = listener.listen(1)?;
-//! # let server = listener.local_addr()?;
-//!
-//! let client = Socket::new_v4(SocketToAssociation::OneToOne)?;
-//! client.bind("127.0.0.1:0".parse()?)?;
-//! let association = client.connect(server).await?;
-//! # let (accepted, _) = listener.accept().await?;
-//! // The peer sees the one address that was bound
-//! assert_eq!(accepted.peer_addrs()?.len(), 1);
-//! # let _ = association;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! # What it covers
-//!
-//! Sockets of both kinds, with the options of RFC 6458 that the table below
-//! names: each row is a section of the RFC and what gives it here.
-//!
-//! | RFC 6458 | Provided by |
-//! | --- | --- |
-//! | 3.1, 4.1: socket, bind, listen, accept, connect, send, receive, shutdown, close | the socket types; a dropped socket is closed |
-//! | 5.3.4 `SCTP_SNDINFO` | `SendOptions` |
-//! | 5.3.5 `SCTP_RCVINFO` | the fields of `ReceivedData` |
-//! | 6.1.1 `SCTP_ASSOC_CHANGE` | `Notification::AssociationChange` |
-//! | 6.1.2 `SCTP_PEER_ADDR_CHANGE` | `Notification::PeerAddressChange` |
-//! | 6.1.5 `SCTP_SHUTDOWN_EVENT` | `Notification::Shutdown` |
-//! | 6.1.11 `SCTP_SEND_FAILED_EVENT` | `Notification::SendFailure` |
-//! | 6.1: the other notifications | `Notification::Unsupported`, with the number of their type and their octets |
-//! | 6.1.3 `SCTP_REMOTE_ERROR` | `Notification::RemoteError` |
-//! | 6.1.7 `SCTP_PARTIAL_DELIVERY_EVENT` | `Notification::PartialDelivery` |
-//! | 6.1.9 `SCTP_SENDER_DRY_EVENT` | `Notification::SenderDry` |
-//! | 8.1.1 `SCTP_RTOINFO` | `set_rto_info`, `rto_info` |
-//! | 8.1.2 `SCTP_ASSOCINFO` | `set_association_params`, `association_params`: the retransmission limit of an association |
-//! | 8.1.3 `SCTP_INITMSG` | `set_init_params`, `init_params`, `InitParams` |
-//! | 8.1.4 `SO_LINGER` | `set_linger`, off or zero |
-//! | 8.1.5 `SCTP_NODELAY` | `set_nodelay`, `nodelay` |
-//! | 8.1.9 `SCTP_PRIMARY_ADDR` | `set_primary_address` |
-//! | 8.1.19 `SCTP_DELAYED_SACK` | `set_sack_info`, `sack_info` |
-//! | `SO_SNDBUF`, `SO_RCVBUF`, `IP_TOS`, `IPV6_TCLASS` | `set_send_buffer_size`, `set_recv_buffer_size`, `set_dscp` and their getters |
-//! | 8.1.12 `SCTP_PEER_ADDR_PARAMS` | `peer_address_params`, `set_peer_address_params`, `request_heartbeat`: heartbeat and retransmission limit |
-//! | 8.1.28 `SCTP_EVENT` | `subscribe_events`, `unsubscribe_events` |
-//! | 8.1.29 `SCTP_RECVRCVINFO` | on for every socket |
-//! | 8.2.1 `SCTP_STATUS` | `status` |
-//! | 8.2.2 `SCTP_GET_PEER_ADDR_INFO` | `paths`, `peer_address_info`: the state, window, round trip, timeout and MTU of each path |
-//! | 8.2.6 `SCTP_GET_ASSOC_STATS` | `association_stats`: the retransmitted chunks, gaps, duplicates, packets and SACKs of an association |
-//! | 9.1 `sctp_bindx`, 9.9 `sctp_connectx` | `bindx`, `connectx` |
-//! | 9.2 `sctp_peeloff` | `OneToManyEndpoint::peeloff` |
-//! | 9.3 `sctp_getpaddrs`, 9.5 `sctp_getladdrs` | `peer_addrs`, `local_addrs` |
-//!
-//! # Terms
-//!
-//! | Term | Meaning |
-//! | --- | --- |
-//! | SCTP | Stream Control Transmission Protocol (RFC 9260): a transport that carries whole messages, in order within a stream, between two endpoints that may each have several addresses |
-//! | Association | What SCTP has in the place of a TCP connection |
-//! | Stream | One of the numbered sequences of messages of an association. Messages of two streams do not wait for each other |
-//! | PPID | Payload protocol identifier: a number that travels with each message and says what it carries. 60 is NGAP and 18 is S1AP |
-//! | One-to-one socket | A socket with one association, which is used like a TCP socket |
-//! | One-to-many socket | A socket with many associations, which is used like a UDP socket |
-//! | Multihoming | An association between several addresses of each side: when a path fails, another carries it |
-//! | Notification | A message of the kernel about an association, which `recv` returns in the place of data when it is subscribed |
+//! For any other option, use the descriptor of the socket: every type implements `AsFd`.
 //!
 //! # The OxiRush family
-//!
-//! - [oxirush-utils](https://docs.rs/oxirush-utils): the 3GPP identities, and the JSON tree with its paths that the others share.
-//! - [oxirush-aper](https://docs.rs/oxirush-aper): aligned PER, the runtime of the NGAP and S1AP codecs.
-//! - [oxirush-nas](https://docs.rs/oxirush-nas): the NAS messages of 5GS and EPS.
-//! - [oxirush-security](https://docs.rs/oxirush-security): NAS security, AKA and the derivation of keys.
+//! - [oxirush-utils](https://docs.rs/oxirush-utils): 3GPP identities and JSON trees.
+//! - [oxirush-aper](https://docs.rs/oxirush-aper): the aligned PER codec of NGAP and S1AP.
+//! - [oxirush-nas](https://docs.rs/oxirush-nas): the NAS messages of 5G and 4G.
+//! - [oxirush-security](https://docs.rs/oxirush-security): NAS security, AKA and key derivation.
 //! - [oxirush-ngap](https://docs.rs/oxirush-ngap): NGAP, between a gNB and an AMF.
 //! - [oxirush-s1ap](https://docs.rs/oxirush-s1ap): S1AP, between an eNB and an MME.
-//! - [oxirush-gtp-u](https://docs.rs/oxirush-gtp-u): GTP-U tunnels, with a test UPF.
-//! - [oxirush-sctp](https://docs.rs/oxirush-sctp): SCTP sockets, which carry NGAP and S1AP.
+//! - [oxirush-gtp-u](https://docs.rs/oxirush-gtp-u): GTP-U tunnels and a test UPF.
+//! - [oxirush-pfcp](https://docs.rs/oxirush-pfcp): PFCP, between an SMF and a UPF.
+//! - [oxirush-sctp](https://docs.rs/oxirush-sctp): SCTP sockets for NGAP and S1AP.
 #![warn(missing_docs)]
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -313,17 +190,13 @@ pub use types::{
     Shutdown, SocketToAssociation,
 };
 
-/// The blocks of the README, which are compiled, and run unless they say
-/// otherwise, with the documentation tests.
+/// The examples of the README, as documentation tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct _Readme;
 
-/// Runs the unit test `test` on a runtime of a thread of its own, and ends the run when it
-/// takes more than 5 s. A thread that loops for good cannot be stopped, and the run waits for
-/// every test: failing the test instead would leave its thread spinning on a processor while
-/// the bounded tests after it time out one by one. The tests that the mutants of such a loop
-/// hold are bounded so.
+/// Runs a unit test in its own thread, and ends the whole run if it takes more than 5 s. A
+/// thread that loops for ever cannot be stopped.
 #[cfg(test)]
 fn bounded<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
     use std::io::Write;

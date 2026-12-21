@@ -1,10 +1,10 @@
-//! Whole-record assembly, independent of descriptor ownership and readiness.
+//! Puts the parts of a message together.
 //!
-//! With `SCTP_FRAGMENT_INTERLEAVE` level 0, Linux's default, the parts of a message are not
-//! interleaved with other messages, also of the other associations of an endpoint: a socket
-//! has one message in parts at most. The kernel delivers something else after a part only
-//! when it gives up the delivery of the message, as when the association is aborted: what
-//! comes next is then not the next part, and the message is dropped.
+//! Linux does not mix the parts of a message with other messages (`SCTP_FRAGMENT_INTERLEAVE`
+//! level 0, the default). A socket has one unfinished message at most.
+//!
+//! If something else comes after a part, the kernel has given up the message, for example
+//! because the association was aborted. The message is then dropped.
 use super::notifications::notification_from_message;
 use crate::types::internal::RcvInfoWire;
 use crate::{NotificationOrData, ReceivedData};

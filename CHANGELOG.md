@@ -11,15 +11,7 @@
 
 ### Changed
 
-- The test of a message longer than 4 MiB is skipped, with a message, where Linux
-  refuses the memory of its send (ENOMEM): other programs hold the SCTP memory of
-  the host, which `net.sctp.sctp_mem` bounds. Any other error still fails it.
-
-### Removed
-
-- `readme/`, the package that compared what each block of the README and of the
-  front page of the documentation printed with the text under it: the blocks check
-  what they give with `assert_eq!`, and run as documentation tests.
+- The README and the documentation are shorter.
 
 ## 0.2.0 - 2026-11-08
 
@@ -40,8 +32,8 @@
   Every socket receives the stream, the payload protocol identifier and the
   association of each message.
 - `subscribe_events(&[Event])` and `unsubscribe_events(&[Event])` apply to
-  every association of the socket and to those to come, and fail at the
-  first event that the kernel refuses, with an error that names it.
+  every association of the socket, also to later ones. Their error names the
+  event that the kernel refused.
 - `Event` has the events whose notifications the crate parses; the send
   failure is `Event::SendFailure`.
 - `SendFailure` has the `stream`, `ppid` and `context` of the message.
@@ -51,10 +43,8 @@
 - The writer of a driver has the type of its socket: `driver::Writer<S>`.
   That of an endpoint names the association of each message, as the
   endpoint does.
-- An endpoint takes the parts of a message one after the other, as Linux
-  has it by default: while a long message of one association comes in
-  parts, the messages of the others wait. It holds one message in parts at
-  most, which `max_message_size` bounds.
+- An endpoint receives one long message at a time. The messages of the other
+  associations wait. `max_message_size` is the limit of its memory.
 - The crate logs nothing: it reports through its errors and notifications,
   and no longer depends on `tracing`.
 
@@ -107,24 +97,16 @@
 
 ### Added
 
-- `SocketOptions::association_stats` reads `SCTP_GET_ASSOC_STATS`: the
-  per-association statistics the kernel keeps, as `AssociationStats`. It
-  reports the chunks an association retransmitted, the gap-acknowledgement
-  blocks and duplicate and out-of-sequence chunks it saw, the packets and
-  SACKs it sent and received, and its highest measured retransmission
-  timeout. A caller that watched only the socket-wide counters could not
-  tell one association's loss from another's.
+- `SocketOptions::association_stats` returns the statistics of one association
+  (`SCTP_GET_ASSOC_STATS`), as `AssociationStats`.
 
 ## 0.1.0 - 2026-10-24
 
 First release, started as a fork of sctp-rs 0.3.1 whose API it does not keep.
 
-- Async SCTP sockets for Tokio on the Linux kernel stack (RFC 6458): `Socket`,
-  `Listener`, `ConnectedSocket` (one association) and `OneToManyEndpoint`
-  (many), with `SocketOptions`, multihoming (`bindx`, `connectx`), typed
-  notifications, the end of an association reported to every later call,
-  `close(deadline)` that loses nothing that was sent, and batches of sends and
-  receives (`send_many`, `recv_many`).
-- The module `driver`: a writer and a reader of a socket, each a task that
-  sends or receives in batches.
+- Async SCTP sockets for Tokio on Linux: `Socket`, `Listener`,
+  `ConnectedSocket` and `OneToManyEndpoint`.
+- `SocketOptions`, multihoming (`bindx`, `connectx`) and notifications.
+- `close(deadline)`, which closes without loss.
+- `send_many`, `recv_many` and the module `driver`, which work in batches.
 - Linux 5.0 or later, Rust 1.88 or later.

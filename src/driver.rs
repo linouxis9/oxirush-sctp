@@ -1,13 +1,15 @@
-//! One task that writes the messages of a socket and one that reads them, each in batches, and
-//! the overload of the queue of the writer, which its latency tells.
+//! Background tasks that send and receive in batches.
 //!
-//! [`spawn`] takes a [`ConnectedSocket`] or a [`OneToManyEndpoint`] and returns a [`Writer`],
-//! which queues messages, and a [`Reader`], which receives whole ones. The writer's task
-//! sends what is queued as soon as it is: a batch is what the queue has at that moment, up to
-//! [`DriverConfig::batch`] messages, and nothing waits for a batch to fill. It takes the
-//! associations of an endpoint in turns, a few messages of each, and keeps the order of the
-//! messages of each association. The reader's task receives up to a batch a call, and passes
-//! on the messages of every association as they come, whole, with their association.
+//! [`spawn`] takes a socket and starts two tasks. One sends the messages that you queue with the
+//! [`Writer`]. The other receives messages, which you take from the [`Reader`].
+//!
+//! Use it when several tasks send many small messages. The task sends everything that is queued in
+//! one system call, and never waits for a batch to fill.
+//!
+//! The messages of one association stay in order. With a [`OneToManyEndpoint`], the associations
+//! take turns.
+//!
+//! # Examples
 //!
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]
@@ -39,25 +41,30 @@
 //!
 //! # Overload
 //!
-//! The writer measures how long each message waits in its queue, its sojourn. A queue that a
-//! burst fills and the socket then drains is no overload; one that stands is, as CoDel
-//! (RFC 8289) tells them apart: the queue is in overload once the shortest sojourn of an
-//! interval ([`DriverConfig::interval`], 100 ms) is above [`DriverConfig::target`] (5 ms),
-//! and leaves it once the shortest of an interval is under it again. A slower trigger has it
-//! in overload too while the 99th percentile of the sojourns is above
-//! [`DriverConfig::ceiling`] (100 ms) for [`DriverConfig::ceiling_intervals`] intervals in a
-//! row (5). In overload, [`Writer::send`] fails at once with [`SendError::Overloaded`], or
-//! waits for the overload to end ([`OnOverload::Wait`]), and the writer counts what it
-//! refused. Nothing is tuned to a rate: by Little's law the length of a queue is the rate of
-//! its arrivals times their sojourn (L = λW), so a sojourn that stands high is a rate of
-//! arrivals above what the socket carries, whatever that rate is.
+//! If messages come faster than the socket can send them, each message waits longer in the queue.
+//! The writer measures this time. The queue is overloaded when one of these is true:
 //!
-//! The queue also holds [`DriverConfig::max_queued`] octets at most (64 MiB), a limit against
-//! memory alone: past it, `send` waits for room, and [`Writer::try_send`] fails with
-//! [`SendError::Full`].
+//! - Every message of the last 100 ms waited more than 5 ms.
+//! - More than 1 % of the messages waited more than 100 ms, for five intervals of 100 ms in a row.
 //!
-//! [`Writer::overload`] has the state, the shortest sojourn and the 50th and 99th percentiles
-//! of the last interval, from a histogram of powers of two, and the counters.
+//! A short burst is not an overload. [`DriverConfig`] changes these values.
+//!
+//! While the queue is overloaded, [`Writer::send`] fails with [`SendError::Overloaded`]. With
+//! [`OnOverload::Wait`], it waits instead.
+//!
+//! The queue also has a maximum size, 64 MiB by default. When it is full, `send` waits, and
+//! [`Writer::try_send`] fails with [`SendError::Full`].
+//!
+//! # Lost messages
+//!
+//! `send` returns when the message is queued, before it is sent. The writer drops a queued message
+//! in these cases:
+//!
+//! - The association does not have the stream of the message.
+//! - The message is longer than the send buffer of the socket.
+//! - The association has ended.
+//!
+//! [`Overload::failed`] counts the dropped messages.
 
 use crate::{AssociationId, ConnectedSocket, NotificationOrData, OneToManyEndpoint, SendOptions};
 use std::collections::{HashMap, VecDeque};
@@ -68,7 +75,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore, mpsc};
 
-/// The sockets that a driver drives: [`ConnectedSocket`] and [`OneToManyEndpoint`].
+/// The sockets that [`spawn`] accepts: [`ConnectedSocket`] and [`OneToManyEndpoint`].
 pub trait Batched: sealed::Sealed + Send + Sync + 'static {}
 
 impl Batched for ConnectedSocket {}
@@ -97,13 +104,15 @@ mod sealed {
     }
 }
 
-/// How a driver batches and when its writer's queue is in overload.
+/// The settings of a [`Writer`] and a [`Reader`].
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_sctp::driver::{DriverConfig, OnOverload};
 /// use std::time::Duration;
 ///
-/// // A writer that waits in overload, with a queue that stands from 10 ms
+/// // Accept waiting times of 10 ms, and wait while the queue is overloaded
 /// let mut config = DriverConfig::default();
 /// config.on_overload = OnOverload::Wait;
 /// config.target = Duration::from_millis(10);
@@ -112,28 +121,26 @@ mod sealed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DriverConfig {
-    /// The most messages of a batch, sent or received in one call: 64.
+    /// The maximum number of messages in one system call. The default is 64.
     pub batch: usize,
-    /// The most messages of one association that a batch takes before the next
-    /// association's: 16.
+    /// The maximum number of messages that one association sends in its turn. The default is 16.
     pub per_association: usize,
-    /// The sojourn above which a queue stands: 5 ms, CoDel's, a few round trips of the
-    /// loopback interface and far below the timers of the protocols that SCTP carries.
+    /// The queue is overloaded if every message of an interval waits longer than this. The default is 5
+    /// ms.
     pub target: Duration,
-    /// The interval over which the shortest sojourn is taken: 100 ms, CoDel's, longer than a
-    /// burst that the socket drains.
+    /// The length of an interval. The default is 100 ms.
     pub interval: Duration,
-    /// The 99th percentile of the sojourns above which the slower trigger counts an
-    /// interval: 100 ms.
+    /// The queue is also overloaded if more than 1 % of the messages wait longer than this, for
+    /// [`ceiling_intervals`][Self::ceiling_intervals] intervals. The default is 100 ms.
     pub ceiling: Duration,
-    /// The intervals in a row that the 99th percentile must be above the ceiling: 5.
+    /// The number of intervals in a row for [`ceiling`][Self::ceiling]. The default is 5.
     pub ceiling_intervals: u32,
-    /// The most octets that the queue holds: 64 MiB, against memory alone.
+    /// The maximum size of the queue, in octets. The default is 64 MiB.
     pub max_queued: usize,
-    /// What [`Writer::send`] does in overload: [`OnOverload::Refuse`].
+    /// What [`Writer::send`] does while the queue is overloaded. The default is [`OnOverload::Refuse`].
     pub on_overload: OnOverload,
-    /// The messages that the reader passes on and the caller has not taken yet, past which
-    /// the reader stops reading the socket: 1024.
+    /// The number of received messages that can wait in the [`Reader`]. The task stops reading the
+    /// socket when there are more. The default is 1024.
     pub reader_capacity: usize,
 }
 
@@ -153,27 +160,27 @@ impl Default for DriverConfig {
     }
 }
 
-/// What [`Writer::send`] does while the queue is in overload.
+/// What [`Writer::send`] does while the queue is overloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OnOverload {
-    /// Fail at once with [`SendError::Overloaded`].
+    /// Fails with [`SendError::Overloaded`].
     Refuse,
-    /// Wait until the overload ends.
+    /// Waits until the overload ends.
     Wait,
 }
 
-/// Why a message was not queued.
+/// The error of [`Writer::send`] and [`Writer::try_send`]. The message was not queued.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SendError {
-    /// The queue is in overload: its sojourns stand above the target.
+    /// The queue is overloaded.
     Overloaded,
-    /// The queue holds [`DriverConfig::max_queued`] octets ([`Writer::try_send`]).
+    /// The queue is full. Only `try_send` returns this.
     Full,
-    /// The writer has stopped: the socket failed, with this error, or the association ended.
+    /// The association has ended or the socket has failed. The value is the error of the socket.
     Closed(std::io::Error),
-    /// An empty message, which SCTP does not have.
+    /// The message is empty. SCTP has no empty messages.
     Empty,
 }
 
@@ -207,30 +214,33 @@ impl From<SendError> for std::io::Error {
     }
 }
 
-/// The state of the queue of a writer, as [`Writer::overload`] reads it.
+/// The state of the queue of a [`Writer`], and its counters.
+///
+/// [`Writer::overload`] returns it. The waiting times are those of the last interval in which
+/// messages were sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Overload {
-    /// Whether the queue is in overload, by either trigger.
+    /// Whether the queue is overloaded.
     pub overloaded: bool,
-    /// The shortest sojourn of the last interval that had messages.
+    /// The shortest time that a message waited.
     pub min: Duration,
-    /// The 50th percentile of its sojourns, as the upper end of a power of two of
-    /// microseconds.
+    /// The median waiting time, rounded up to a power of two in microseconds.
     pub p50: Duration,
-    /// Its 99th percentile, likewise.
+    /// The 99th percentile of the waiting times, rounded up to a power of two in microseconds.
     pub p99: Duration,
-    /// The messages in the queue.
+    /// The number of messages in the queue.
     pub queued: usize,
-    /// Its octets.
+    /// The size of the queue, in octets.
     pub queued_octets: usize,
-    /// The messages sent.
+    /// The number of messages sent.
     pub sent: u64,
-    /// The messages refused in overload.
+    /// The number of messages refused because of an overload.
     pub refused: u64,
-    /// Their octets.
+    /// The number of octets refused because of an overload.
     pub refused_octets: u64,
-    /// The messages dropped because their association ended or a send failed.
+    /// The number of messages that were queued and then dropped. See [Lost
+    /// messages][self#lost-messages].
     pub failed: u64,
 }
 
@@ -308,10 +318,10 @@ struct Window {
     p99: Duration,
 }
 
-/// The queue of the messages of a socket of type `S`, which a task of its own writes in
-/// batches. Clones share it; the task ends, after the queue is empty, when the last clone is
-/// dropped. The writer of a [`OneToManyEndpoint`] names the association of each message, as
-/// the endpoint's `send` does.
+/// Queues messages for a socket.
+///
+/// [`spawn`] returns it. Clone it to send from several tasks. When you drop the last clone, the
+/// messages in the queue are still sent.
 pub struct Writer<S> {
     shared: Arc<Shared>,
     socket: PhantomData<fn() -> S>,
@@ -344,9 +354,17 @@ impl<S> std::fmt::Debug for Writer<S> {
 }
 
 impl Writer<ConnectedSocket> {
-    /// Queue a message: at once, unless the queue is in overload, where it fails with
-    /// [`SendError::Overloaded`] or waits, as [`DriverConfig::on_overload`] says, or full,
-    /// where it waits for room.
+    /// Queues a message.
+    ///
+    /// It waits while the queue is full. The message is not sent yet when this returns.
+    ///
+    /// # Errors
+    ///
+    /// - [`SendError::Overloaded`]: the queue is overloaded, unless you chose [`OnOverload::Wait`].
+    /// - [`SendError::Empty`]: the payload is empty.
+    /// - [`SendError::Closed`]: the association has ended.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # use oxirush_sctp::{Socket, SocketToAssociation};
@@ -361,14 +379,14 @@ impl Writer<ConnectedSocket> {
     /// use oxirush_sctp::driver::{self, DriverConfig, SendError};
     /// use oxirush_sctp::SendOptions;
     ///
-    /// // Every task that sends has a clone of the writer
+    /// // Clone the writer for a second task
     /// let (writer, _) = driver::spawn(client, DriverConfig::default())?;
     /// let (_, _reader) = driver::spawn(server, DriverConfig::default())?;
     /// let other = writer.clone();
     /// tokio::spawn(async move { other.send(vec![1], SendOptions::new()).await });
     /// writer.send(vec![2], SendOptions::new().stream(1)).await?;
     ///
-    /// // SCTP has no empty message
+    /// // An empty message is an error
     /// let empty = writer.send(Vec::new(), SendOptions::new()).await;
     /// assert!(matches!(empty, Err(SendError::Empty)));
     /// # Ok(())
@@ -378,17 +396,29 @@ impl Writer<ConnectedSocket> {
         self.queue(0, payload, options).await
     }
 
-    /// Queue a message without waiting: [`SendError::Full`] where [`send`][Self::send] would
-    /// wait for room, and [`SendError::Overloaded`] in overload, whatever
-    /// [`DriverConfig::on_overload`] says.
+    /// Queues a message without waiting.
+    ///
+    /// # Errors
+    ///
+    /// - [`SendError::Full`]: the queue is full.
+    /// - [`SendError::Overloaded`]: the queue is overloaded, also with [`OnOverload::Wait`].
+    /// - [`SendError::Empty`]: the payload is empty.
+    /// - [`SendError::Closed`]: the association has ended.
     pub fn try_send(&self, payload: Vec<u8>, options: SendOptions) -> Result<(), SendError> {
         self.try_queue(0, payload, options)
     }
 }
 
 impl Writer<OneToManyEndpoint> {
-    /// Queue a message for association `assoc_id`, as the writer of a connected socket queues
-    /// one.
+    /// Queues a message for the association `assoc_id`.
+    ///
+    /// It waits while the queue is full. The message is not sent yet when this returns. If the
+    /// association does not exist, the message is dropped later, without an error here.
+    ///
+    /// # Errors
+    ///
+    /// - [`SendError::Overloaded`]: the queue is overloaded, unless you chose [`OnOverload::Wait`].
+    /// - [`SendError::Empty`]: the payload is empty.
     pub async fn send(
         &self,
         assoc_id: AssociationId,
@@ -398,8 +428,13 @@ impl Writer<OneToManyEndpoint> {
         self.queue(assoc_id, payload, options).await
     }
 
-    /// Queue a message for association `assoc_id` without waiting, as the writer of a
-    /// connected socket queues one.
+    /// Queues a message for the association `assoc_id` without waiting.
+    ///
+    /// # Errors
+    ///
+    /// - [`SendError::Full`]: the queue is full.
+    /// - [`SendError::Overloaded`]: the queue is overloaded, also with [`OnOverload::Wait`].
+    /// - [`SendError::Empty`]: the payload is empty.
     pub fn try_send(
         &self,
         assoc_id: AssociationId,
@@ -471,7 +506,9 @@ impl<S> Writer<S> {
         Ok(())
     }
 
-    /// The state of the queue and its counters.
+    /// Returns the state of the queue and its counters.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # use oxirush_sctp::{Socket, SocketToAssociation};
@@ -588,16 +625,22 @@ impl<S> Writer<S> {
     }
 }
 
-/// The whole messages and notifications of a socket, as its reader's task receives them, and
-/// its errors; `None` once the association of a connected socket ended, or the reader stopped
-/// on an error, which came before.
+/// The messages, notifications and errors that a socket received.
+///
+/// [`spawn`] returns it. If you drop it, the socket is no longer read.
 #[derive(Debug)]
 pub struct Reader {
     received: mpsc::Receiver<std::io::Result<NotificationOrData>>,
 }
 
 impl Reader {
-    /// The next message, notification or error.
+    /// Returns the next message, notification or error.
+    ///
+    /// `None` means that the association was shut down, or that the reader stopped after an error. The
+    /// reader goes on after an `InvalidData` error (a message that was too long), and stops after any
+    /// other.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -613,7 +656,7 @@ impl Reader {
     /// let (server, _) = listener.accept().await?;
     /// let (_writer, mut reader) = driver::spawn(server, DriverConfig::default())?;
     ///
-    /// // A message, then `None` once the peer has closed the association
+    /// // The client sends one message and closes the association
     /// client.send(b"hello", SendOptions::new()).await?;
     /// drop(client);
     /// let Some(Ok(NotificationOrData::Data(message))) = reader.recv().await else {
@@ -628,7 +671,12 @@ impl Reader {
         self.received.recv().await
     }
 
-    /// Up to `limit` of them, appended to `out`, waiting for the first: how many.
+    /// Receives up to `limit` messages, notifications and errors, and returns how many.
+    ///
+    /// It waits for the first one, and appends them to `out`. The number is 0 where
+    /// [`recv`][Self::recv] returns `None`, or if `limit` is 0.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # use oxirush_sctp::{Socket, SocketToAssociation};
@@ -648,7 +696,6 @@ impl Reader {
     /// for index in 0..10_u8 {
     ///     writer.send(vec![index], SendOptions::new()).await?;
     /// }
-    /// // What has come, 64 messages a call at most
     /// let mut received = Vec::new();
     /// while received.len() < 10 {
     ///     reader.recv_many(&mut received, 64).await;
@@ -664,27 +711,28 @@ impl Reader {
         self.received.recv_many(out, limit).await
     }
 
-    /// The receiver itself, for `tokio_stream` and the like.
+    /// Returns the channel of the reader, for example to make a `Stream` with `tokio_stream`.
     pub fn into_inner(self) -> mpsc::Receiver<std::io::Result<NotificationOrData>> {
         self.received
     }
 }
 
-/// Start the writer's task and the reader's task of `socket`, on the current Tokio runtime,
-/// which needs its time driver for the overload.
+/// Starts the two tasks of a socket, on the current Tokio runtime.
 ///
-/// It turns Nagle's algorithm off on the socket
-/// ([`SocketOptions::set_nodelay`][crate::SocketOptions::set_nodelay]): the
-/// writer bundles what is queued itself, and Nagle's algorithm would hold a batch back for
-/// the acknowledgement of the last one, which a peer may delay by 200 ms.
+/// It also turns on [`set_nodelay`][crate::SocketOptions::set_nodelay]. The socket is closed when
+/// both tasks have ended: drop the reader and every writer.
+///
+/// The runtime must have its time driver enabled.
 ///
 /// # Errors
 ///
-/// When the socket refuses the option.
+/// Returns the error of the kernel if the socket refuses the option.
 ///
 /// # Panics
 ///
-/// Outside a Tokio runtime, and for a [`DriverConfig::batch`] of 0.
+/// Panics outside a Tokio runtime, or if [`DriverConfig::batch`] is 0.
+///
+/// # Examples
 ///
 /// ```
 /// # use oxirush_sctp::{Socket, SocketToAssociation};
@@ -699,7 +747,7 @@ impl Reader {
 /// use oxirush_sctp::driver::{self, DriverConfig};
 /// use oxirush_sctp::{NotificationOrData, SendOptions};
 ///
-/// // A writer for the client, a reader for the server
+/// // The client sends, the server receives
 /// let (writer, _) = driver::spawn(client, DriverConfig::default())?;
 /// let (_, mut reader) = driver::spawn(server, DriverConfig::default())?;
 /// writer.send(b"NG SETUP REQUEST".to_vec(), SendOptions::new().ppid(60)).await?;

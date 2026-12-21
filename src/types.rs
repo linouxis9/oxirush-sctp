@@ -1,4 +1,4 @@
-//! Types used by the Public APIs
+//! The values that the sockets take and return.
 
 /// Octets as `Debug` prints them: their number, then each in hexadecimal.
 pub(crate) struct Octets<'a>(pub(crate) &'a [u8]);
@@ -13,44 +13,42 @@ impl std::fmt::Debug for Octets<'_> {
     }
 }
 
-/// SCTP Association ID Type
+/// The ID of an association of a socket.
 pub type AssociationId = i32;
 
-/// Flags of `bindx`.
+/// What `bindx` does with the addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BindxFlags {
-    /// Add the addresses passed (corresponding to `SCTP_BINDX_ADD_ADDR`)
+    /// Adds the addresses.
     Add,
 
-    /// Remove the addresses passed (corresponding to `SCTP_BINDX_REM_ADDR`)
+    /// Removes the addresses.
     Remove,
 }
 
-/// SocketToAssociation: One-to-Many or One-to-One style Socket
+/// How many associations a socket has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SocketToAssociation {
-    /// One Association per Socket (TCP Style Socket.)
+    /// One association for each socket, as with TCP.
     OneToOne,
 
-    /// Many Associations per Socket (UDP Style Socket.)
+    /// Many associations on one socket, as with UDP.
     OneToMany,
 }
 
-/// What a `recv` call returns: a message or a notification.
+/// What `recv` returns: a message or a notification.
 ///
-/// The end of an association is neither:
-/// [`ConnectedSocket::recv`][crate::ConnectedSocket::recv] returns `None` for an association
-/// that was shut down, and an error for one that was aborted or lost.
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use oxirush_sctp::{Event, Notification, NotificationOrData, SendOptions, Socket};
-/// use oxirush_sctp::{SocketToAssociation};
+/// use oxirush_sctp::SocketToAssociation;
 ///
-/// // A socket that subscribes to the changes of its associations
+/// // Subscribe to the changes of the association
 /// let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
 /// socket.bind("127.0.0.1:0".parse()?)?;
 /// socket.options().subscribe_events(&[Event::Association])?;
@@ -61,7 +59,7 @@ pub enum SocketToAssociation {
 /// peer.send(b"hello", SendOptions::new()).await?;
 /// let (association, _) = listener.accept().await?;
 ///
-/// // The association comes up, then the message
+/// // The first item says that the association is up. The second is the message
 /// for _ in 0..2 {
 ///     match association.recv().await? {
 ///         Some(NotificationOrData::Notification(Notification::AssociationChange(change))) => {
@@ -76,16 +74,16 @@ pub enum SocketToAssociation {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationOrData {
-    /// SCTP Notification received by a `recv` call.
+    /// A notification of the kernel. You only get those that you subscribed to.
     Notification(Notification),
 
-    /// SCTP Data Received by a `recv` call.
+    /// A message of the peer.
     Data(ReceivedData),
 }
 
-/// A message that `recv` returned: its payload, its sender and its receive information
-/// (`SCTP_RCVINFO`), which every socket requests. `Debug` prints the payload as its length
-/// and its octets in hexadecimal.
+/// A message that was received.
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -99,7 +97,7 @@ pub enum NotificationOrData {
 /// let peer = peer.connect(listener.local_addr()?).await?;
 /// let (association, _) = listener.accept().await?;
 ///
-/// // A message on stream 0, with the payload protocol identifier of NGAP
+/// // 60 is the payload protocol identifier of NGAP
 /// peer.send(b"NG SETUP REQUEST", SendOptions::new().stream(0).ppid(60)).await?;
 /// if let Some(NotificationOrData::Data(message)) = association.recv().await? {
 ///     assert_eq!(message.payload, b"NG SETUP REQUEST");
@@ -111,25 +109,23 @@ pub enum NotificationOrData {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceivedData {
-    /// Received Message Payload.
+    /// The content of the message.
     pub payload: Vec<u8>,
 
-    /// The stream the message arrived on.
+    /// The stream of the message.
     pub stream: u16,
 
-    /// Payload protocol identifier, as [`SendOptions::ppid`] takes it: 60 for NGAP.
+    /// The payload protocol identifier of the message. For example, 60 is NGAP.
     pub ppid: u32,
 
-    /// Association the message arrived on, which
-    /// [`OneToManyEndpoint::send`][crate::OneToManyEndpoint::send] takes to answer on a
-    /// one-to-many socket.
+    /// The association of the message. Pass it to
+    /// [`OneToManyEndpoint::send`][crate::OneToManyEndpoint::send] to answer.
     pub assoc_id: AssociationId,
 
-    /// Whether the message was sent unordered ([`SendOptions::unordered`]).
+    /// Whether the message was sent unordered. See [`SendOptions::unordered`].
     pub unordered: bool,
 
-    /// Address of the peer that sent the message: one of the addresses of a multihomed peer.
-    /// `None` when the kernel gives no address.
+    /// The address of the peer that the message came from, if the kernel gives it.
     pub from: Option<std::net::SocketAddr>,
 }
 
@@ -146,15 +142,16 @@ impl std::fmt::Debug for ReceivedData {
     }
 }
 
-/// Options for sending a message with [`ConnectedSocket::send`][crate::ConnectedSocket::send]
-/// or [`OneToManyEndpoint::send`][crate::OneToManyEndpoint::send].
+/// How to send a message: its stream, its payload protocol identifier and its order.
 ///
-/// The default is an ordered message on stream 0 with the payload protocol identifier 0.
+/// The default is stream 0, identifier 0, in order.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_sctp::SendOptions;
 ///
-/// // Stream 1, and the payload protocol identifier of NGAP
+/// // Stream 1. 60 is the payload protocol identifier of NGAP
 /// let options = SendOptions::new().stream(1).ppid(60);
 /// assert_eq!(options, SendOptions::default().ppid(60).stream(1));
 /// ```
@@ -167,7 +164,7 @@ pub struct SendOptions {
 }
 
 impl SendOptions {
-    /// The default options.
+    /// Creates the default options.
     pub const fn new() -> Self {
         Self {
             stream_id: 0,
@@ -177,28 +174,31 @@ impl SendOptions {
         }
     }
 
-    /// The stream to send on, below [`ConnStatus::outstreams`].
+    /// Sets the stream.
+    ///
+    /// The streams are numbered from 0. [`ConnStatus::outstreams`] is their number.
     #[must_use]
     pub const fn stream(mut self, stream_id: u16) -> Self {
         self.stream_id = stream_id;
         self
     }
 
-    /// The payload protocol identifier, as a number: 60 for NGAP, 18 for S1AP.
+    /// Sets the payload protocol identifier. For example, 60 is NGAP and 18 is S1AP.
     #[must_use]
     pub const fn ppid(mut self, ppid: u32) -> Self {
         self.ppid = ppid;
         self
     }
 
-    /// Deliver without ordering relative to the other messages of the stream.
+    /// Lets the message arrive before earlier messages of its stream.
     #[must_use]
     pub const fn unordered(mut self, unordered: bool) -> Self {
         self.unordered = unordered;
         self
     }
 
-    /// A number of the application, which a send failure notification gives back.
+    /// Sets a number of your choice, which comes back in [`SendFailure::context`] if the message is not
+    /// delivered.
     #[must_use]
     pub const fn context(mut self, context: u32) -> Self {
         self.context = context;
@@ -206,35 +206,33 @@ impl SendOptions {
     }
 }
 
-/// Heartbeat and failure-detection settings for one destination path (`SCTP_PEER_ADDR_PARAMS`).
+/// The heartbeat and the retransmission limit of a path to the peer.
 ///
-/// Times are in milliseconds. Setting these fields leaves PMTU discovery, SACK delay and other
-/// Linux path settings unchanged. Association 0 selects socket defaults; an unspecified address
-/// applies to all paths of the selected association (RFC 6458, Section 8.1.12).
+/// [`peer_address_params`][crate::SocketOptions::peer_address_params] and
+/// [`set_peer_address_params`][crate::SocketOptions::set_peer_address_params] use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeerAddressParams {
-    /// Association to query or change; ignored on one-to-one sockets.
+    /// The ID of the association. 0 means the defaults for new associations. A one-to-one socket
+    /// ignores it.
     pub assoc_id: AssociationId,
 
-    /// Peer path, or an unspecified address for defaults/all paths.
+    /// The address of the peer. An unspecified address, such as `0.0.0.0`, means every path.
     pub address: std::net::SocketAddr,
 
-    /// Whether periodic heartbeats are enabled on the path.
+    /// Whether heartbeats are sent.
     pub heartbeat_enabled: bool,
 
-    /// Interval between heartbeats, applied only when enabling them. Disabling leaves the
-    /// previous interval unchanged. Zero explicitly selects zero rather than leaving it unchanged.
+    /// The time between two heartbeats. It is set only if `heartbeat_enabled` is true.
     pub heartbeat_interval: std::time::Duration,
 
-    /// Path retransmission limit; zero leaves the kernel value unchanged when setting.
+    /// The number of retransmissions after which the path is unreachable. When you set it, 0 leaves the
+    /// current value.
     pub path_max_retrans: u16,
 }
 
 impl PeerAddressParams {
-    /// The settings of a path, to change with
-    /// [`set_peer_address_params`][crate::SocketOptions::set_peer_address_params]: heartbeats
-    /// enabled every 30 seconds, and the retransmission limit of the kernel.
+    /// Creates settings with a heartbeat every 30 seconds and an unchanged retransmission limit.
     pub fn new(assoc_id: AssociationId, address: std::net::SocketAddr) -> Self {
         Self {
             assoc_id,
@@ -246,8 +244,11 @@ impl PeerAddressParams {
     }
 }
 
-/// What the associations of a socket start with (`SCTP_INITMSG`, Section 8.1.3 of RFC 6458).
-/// When setting them, a 0 leaves the value unchanged, as `Default` has it.
+/// The number of streams that a new association asks for, and how often a connection is tried.
+///
+/// When you set them, 0 leaves the current value.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_sctp::InitParams;
@@ -258,21 +259,21 @@ impl PeerAddressParams {
 /// ```
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct InitParams {
-    /// Outbound streams that this side asks for. Linux opens ten by default.
+    /// The number of streams to send on. Linux asks for 10 by default.
     pub outbound_streams: u16,
 
-    /// Inbound streams that this side takes at most.
+    /// The maximum number of streams that the peer can send on.
     pub inbound_streams: u16,
 
-    /// Times that the INIT is sent before the association fails to start.
+    /// How many times the connection request (INIT) is sent.
     pub max_attempts: u16,
 
-    /// The longest that the INIT waits before it is sent again, in milliseconds.
+    /// The maximum time between two connection requests, in milliseconds.
     pub max_init_timeout: u16,
 }
 
 impl InitParams {
-    /// Ask for `outbound` streams, and take `inbound` at most, leaving the rest unchanged.
+    /// Sets the numbers of streams, and leaves the other values.
     pub const fn streams(outbound: u16, inbound: u16) -> Self {
         Self {
             outbound_streams: outbound,
@@ -283,37 +284,37 @@ impl InitParams {
     }
 }
 
-/// Retransmission timeout parameters (`SCTP_RTOINFO`, see Section 8.1.1 of RFC 6458).
+/// The retransmission timeouts of an association, in milliseconds.
 ///
-/// The times are in milliseconds. When setting them, a 0 leaves the value unchanged.
+/// When you set them, 0 leaves the current value.
+///
+/// # Examples
 ///
 /// ```
 /// use oxirush_sctp::RtoInfo;
 ///
-/// // The defaults of the socket: 200 ms at first, between 100 ms and 1 s
+/// // 200 ms at first, then between 100 ms and 1 s
 /// let rto = RtoInfo::new(200, 1000, 100);
 /// assert_eq!((rto.assoc_id, rto.initial, rto.max, rto.min), (0, 200, 1000, 100));
 /// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RtoInfo {
-    /// Association ID of the association, or 0 for the defaults of the socket, which new
-    /// associations start with. It is ignored for the association of a One-to-one socket.
+    /// The ID of the association. 0 means the defaults for new associations. A one-to-one socket
+    /// ignores it.
     pub assoc_id: AssociationId,
 
-    /// Initial retransmission timeout, also of the INIT.
+    /// The timeout before a round trip is measured.
     pub initial: u32,
 
-    /// Maximum retransmission timeout.
+    /// The maximum timeout.
     pub max: u32,
 
-    /// Minimum retransmission timeout.
+    /// The minimum timeout.
     pub min: u32,
 }
 
 impl RtoInfo {
-    /// The initial, the maximum and the minimum retransmission timeout, in milliseconds,
-    /// for the defaults of the socket: `assoc_id` is 0, and names one association of a
-    /// one-to-many socket when it is set.
+    /// Creates timeouts, in milliseconds, with an association ID of 0.
     pub fn new(initial: u32, max: u32, min: u32) -> Self {
         Self {
             assoc_id: 0,
@@ -324,19 +325,19 @@ impl RtoInfo {
     }
 }
 
-/// Association parameters (`SCTP_ASSOCINFO`, see Section 8.1.2 of RFC 6458).
+/// The parameters of an association.
 ///
-/// When setting them, a 0 leaves the value unchanged.
+/// When you set them, 0 leaves the current value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AssociationParams {
-    /// Association ID of the association, or 0 for the defaults of the socket, which new
-    /// associations start with. It is ignored for the association of a One-to-one socket.
+    /// The ID of the association. 0 means the defaults for new associations. A one-to-one socket
+    /// ignores it.
     pub assoc_id: AssociationId,
 
-    /// Retransmissions over all the paths together after which the association is lost.
+    /// The number of retransmissions, over all paths, after which the association is lost.
     pub max_retransmissions: u16,
 
-    /// Number of addresses of the peer. Read only.
+    /// The number of addresses of the peer. Read only.
     pub peer_addresses: u16,
 
     /// The receive window of the peer, in octets. Read only.
@@ -345,56 +346,58 @@ pub struct AssociationParams {
     /// The receive window of this side, in octets. Read only.
     pub local_rwnd: u32,
 
-    /// Life of the cookie that this side sends, in milliseconds.
+    /// The lifetime of the cookie that this side sends, in milliseconds.
     pub cookie_life: u32,
 }
 
-/// Per-association statistics (`SCTP_GET_ASSOC_STATS`, see Section 8.2.6 of
-/// RFC 6458), read only. The counts are since the association began.
+/// The statistics of an association, since it started.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AssociationStats {
-    /// Association ID the statistics are of.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
-    /// Highest measured retransmission timeout, in milliseconds.
+    /// The highest retransmission timeout, in milliseconds.
     pub max_rto: u64,
-    /// Chunks retransmitted: data the peer did not acknowledge in time.
+    /// The number of chunks that were retransmitted.
     pub rtx_chunks: u64,
-    /// Gap acknowledgement blocks received: a sign of loss or reordering.
+    /// The number of gap acknowledgement blocks received. They are a sign of loss or reordering.
     pub gap_count: u64,
-    /// Data chunks received out of sequence.
+    /// The number of data chunks received out of sequence.
     pub out_of_sequence_tsns: u64,
-    /// Duplicate data chunks received.
+    /// The number of duplicate data chunks received.
     pub in_dup_chunks: u64,
-    /// Packets sent.
+    /// The number of packets sent.
     pub out_packets: u64,
-    /// Packets received.
+    /// The number of packets received.
     pub in_packets: u64,
-    /// SACK packets sent.
+    /// The number of acknowledgements (SACK) sent.
     pub out_sacks: u64,
-    /// SACK packets received.
+    /// The number of acknowledgements (SACK) received.
     pub in_sacks: u64,
 }
 
-/// Delayed acknowledgement (`SCTP_DELAYED_SACK`, see Section 8.1.19 of RFC 6458).
+/// How long an acknowledgement can wait.
+///
+/// When you set the values, 0 leaves the current value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SackInfo {
-    /// Association ID of the association, or 0 for the defaults of the socket. It is ignored
-    /// for the association of a One-to-one socket.
+    /// The ID of the association. 0 means the defaults for new associations. A one-to-one socket
+    /// ignores it.
     pub assoc_id: AssociationId,
 
-    /// Time that an acknowledgement may wait, in milliseconds. When setting, 0 leaves it
-    /// unchanged.
+    /// The maximum time that an acknowledgement waits, in milliseconds.
     pub delay: u32,
 
-    /// Number of packets after which an acknowledgement is sent without waiting: 1 turns
-    /// the delay off. When setting, 0 leaves it unchanged.
+    /// The number of packets after which an acknowledgement is sent at once. With 1, no acknowledgement
+    /// waits.
     pub frequency: u32,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-#[non_exhaustive]
-/// An `enum` representing the notifications received on the SCTP Sockets. `Debug` prints
-/// octets as their length and each in hexadecimal.
+/// An event of an association or of the socket.
+///
+/// Subscribe to an [`Event`] with [`subscribe_events`][crate::SocketOptions::subscribe_events].
+/// `recv` then returns its notifications.
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -405,13 +408,13 @@ pub struct SackInfo {
 /// use oxirush_sctp::{AssocChangeState, Event, Notification, NotificationOrData};
 /// use oxirush_sctp::{Socket, SocketToAssociation};
 ///
-/// // A client that subscribes to the changes of its association before connecting
+/// // Subscribe before connecting
 /// let client = Socket::new_v4(SocketToAssociation::OneToOne)?;
 /// let events = [Event::Association];
 /// client.options().subscribe_events(&events)?;
 /// let client = client.connect(listener.local_addr()?).await?;
 ///
-/// // The first that it receives: the association is up, with its streams
+/// // The first notification says that the association is up
 /// let received = client.recv().await?;
 /// let Some(NotificationOrData::Notification(Notification::AssociationChange(change))) = received
 /// else {
@@ -422,41 +425,40 @@ pub struct SackInfo {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Notification {
-    /// Association Change Notification. See Section 6.1.1 of RFC 6458.
+    /// An association started or ended. Event: [`Event::Association`].
     AssociationChange(AssociationChange),
 
-    /// Shutdown Notification. See Section 6.1.5 of RFC 6458.
+    /// The peer shuts the association down. Event: [`Event::Shutdown`].
     Shutdown(Shutdown),
 
-    /// Peer path status changed. Subscribe to [`Event::Address`].
+    /// A path to the peer changed state. Event: [`Event::Address`].
     PeerAddressChange(PeerAddressChange),
 
-    /// A message could not be delivered. Subscribe to [`Event::SendFailure`].
+    /// A message was not delivered. Event: [`Event::SendFailure`].
     SendFailure(SendFailure),
 
-    /// The peer sent an ERROR chunk. Subscribe to [`Event::PeerError`].
+    /// The peer reports an error. Event: [`Event::PeerError`].
     RemoteError(RemoteError),
 
-    /// The delivery of a message in several parts was given up. Subscribe to
+    /// A long message was received in part, and the rest will not come. Event:
     /// [`Event::PartialDelivery`].
     PartialDelivery(PartialDelivery),
 
-    /// The association has no more data to send or to retransmit. Subscribe to
-    /// [`Event::SenderDry`].
+    /// Everything was sent and acknowledged. Event: [`Event::SenderDry`].
     SenderDry {
-        /// Association that has nothing left to send.
+        /// The ID of the association.
         assoc_id: AssociationId,
     },
 
-    /// A notification this crate does not parse: of an event that [`Event`] does not have,
-    /// which a descriptor configured elsewhere may receive, or malformed for its type.
+    /// A notification that this crate does not decode.
     Unsupported {
-        /// Type of the notification as the kernel numbers it (`sn_type`), 0 for a
-        /// notification too short to have one.
+        /// The number of its type (`sn_type`), or 0 if it is too short.
         kind: u16,
 
-        /// The notification as the kernel delivered it, header included, in host byte order.
+        /// The whole notification, as the kernel wrote it.
         data: Vec<u8>,
     },
 }
@@ -489,14 +491,14 @@ impl std::fmt::Debug for Notification {
     }
 }
 
-/// Status reported by a peer-address-change notification.
+/// The new state of a path, in a [`PeerAddressChange`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PeerAddressState {
-    /// The path is reachable.
+    /// The path works.
     Available,
 
-    /// The path is unreachable after its retransmission limit.
+    /// The path does not work: the retransmission limit was reached.
     Unreachable,
 
     /// The address was removed from the association.
@@ -505,16 +507,16 @@ pub enum PeerAddressState {
     /// The address was added to the association.
     Added,
 
-    /// The address became the primary path.
+    /// The address is now the primary one.
     MadePrimary,
 
-    /// The address was confirmed reachable.
+    /// The peer answered at this address for the first time.
     Confirmed,
 
-    /// Linux marked the path potentially failed.
+    /// The path may have failed.
     PotentiallyFailed,
 
-    /// A state unknown to this crate; its kernel value is preserved.
+    /// A state that this crate does not know, with its number in the kernel.
     Unknown(i32),
 }
 
@@ -533,51 +535,51 @@ impl PeerAddressState {
     }
 }
 
-/// A peer path change (`SCTP_PEER_ADDR_CHANGE`, RFC 6458 Section 6.1.2).
+/// A path to the peer changed state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeerAddressChange {
-    /// Notification flags as delivered by the kernel.
+    /// The flags of the notification.
     pub flags: u16,
 
-    /// The affected peer address.
+    /// The address of the peer.
     pub address: std::net::SocketAddr,
 
-    /// New path state, including unrecognized kernel values.
+    /// The new state of the path.
     pub state: PeerAddressState,
 
-    /// Kernel error code associated with this change.
+    /// The error code of the kernel, or 0.
     pub error: i32,
 
-    /// Association whose path changed.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
 }
 
-/// A send failure (`SCTP_SEND_FAILED_EVENT`, RFC 6458 Section 6.1.11).
+/// A message that was not delivered.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendFailure {
-    /// Whether the message was put on the wire, without its delivery being confirmed. A
-    /// message that was not is known not to have reached the peer.
+    /// Whether the message was sent. If it is `false`, the peer has not received the message. If it is
+    /// `true`, the peer may have received it.
     pub sent: bool,
 
-    /// Why the send failed: an error cause of SCTP (RFC 9260, Section 3.3.10), such as 12
-    /// after the peer's application aborted the association. 0 when Linux gives none.
+    /// The SCTP error cause, or 0 if Linux gives none. For example, 12 means that the application of
+    /// the peer aborted the association.
     pub cause: u16,
 
     /// The stream of the message.
     pub stream: u16,
 
-    /// Its payload protocol identifier, as a number: 60 for NGAP.
+    /// The payload protocol identifier of the message.
     pub ppid: u32,
 
-    /// The number that [`SendOptions::context`] gave it.
+    /// The number that you set with [`SendOptions::context`].
     pub context: u32,
 
-    /// Association whose message failed; can be 0 if establishment failed before an ID was assigned.
+    /// The ID of the association. It can be 0 if the association never started.
     pub assoc_id: AssociationId,
 
-    /// Undelivered message bytes returned by the kernel.
+    /// The content of the message.
     pub payload: Vec<u8>,
 }
 
@@ -595,17 +597,18 @@ impl std::fmt::Debug for SendFailure {
     }
 }
 
-/// An ERROR chunk of the peer (`SCTP_REMOTE_ERROR`, RFC 6458 Section 6.1.3).
+/// An error that the peer reports.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RemoteError {
-    /// The error cause of SCTP that the peer reports (RFC 9260, Section 3.3.10).
+    /// The SCTP error cause ([RFC 9260, section
+    /// 3.3.10](https://www.rfc-editor.org/rfc/rfc9260.html#section-3.3.10)).
     pub cause: u16,
 
-    /// Association whose peer sent the error.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// The error cause as the peer sent it, from its cause code on.
+    /// The whole error cause, with its code and its length.
     pub data: Vec<u8>,
 }
 
@@ -619,51 +622,46 @@ impl std::fmt::Debug for RemoteError {
     }
 }
 
-/// The delivery of a message in several parts was given up
-/// (`SCTP_PARTIAL_DELIVERY_EVENT`, RFC 6458 Section 6.1.7): what was received of the message
-/// is to be discarded, which `recv` has done.
+/// A long message was received in part, and the rest will not come.
+///
+/// `recv` discards the part that was received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PartialDelivery {
-    /// What happened, as the kernel numbers it: 0 is `SCTP_PARTIAL_DELIVERY_ABORTED`.
+    /// What happened. Linux only uses 0, which means that the delivery was aborted.
     pub indication: u32,
 
-    /// Association of the message.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// Stream of the message.
+    /// The stream of the message.
     pub stream: u32,
 
-    /// Stream sequence number of the message.
+    /// The stream sequence number of the message.
     pub sequence: u32,
 }
 
-/// AssociationChange: Structure returned as notification for Association Change.
-///
-/// To subscribe to this notification type, an application should call
-/// [`subscribe_events`][crate::SocketOptions::subscribe_events] using the [`Event`]
-/// type as [`Event::Association`].
+/// An association started or ended.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AssociationChange {
-    /// Association Change state. See also [`AssocChangeState`].
+    /// What happened.
     pub state: AssocChangeState,
 
-    /// Error cause of SCTP when the association was lost or could not start (RFC 9260,
-    /// Section 3.3.10): 12 after the peer's application aborted. 0 when there is none.
+    /// The SCTP error cause if the association was lost, or 0. For example, 12 means that the
+    /// application of the peer aborted it.
     pub cause: u16,
 
-    /// Maximum number of outbound streams.
+    /// The number of streams that this side can send on.
     pub outbound_streams: u16,
 
-    /// Maximum number of inbound streams.
+    /// The number of streams that the peer can send on.
     pub inbound_streams: u16,
 
-    /// Association ID for the event.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// Additional data for the event: the error causes of the ABORT when the peer aborted the
-    /// association.
+    /// The error causes of the peer, if it aborted the association.
     pub info: Vec<u8>,
 }
 
@@ -680,67 +678,61 @@ impl std::fmt::Debug for AssociationChange {
     }
 }
 
-/// Shutdown: Structure returned as notification when the peer shuts the association down.
-///
-/// To subscribe to this notification type, an application should call
-/// [`subscribe_events`][crate::SocketOptions::subscribe_events] using the [`Event`]
-/// type as [`Event::Shutdown`].
+/// The peer shuts the association down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Shutdown {
-    /// Association ID for the event.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
 }
 
-/// An event whose notifications `recv` returns once it is subscribed, with
-/// [`subscribe_events`][`crate::SocketOptions::subscribe_events`]. Its value is the type of
-/// the notification (`enum sctp_sn_type`).
+/// An event to subscribe to, with [`subscribe_events`][crate::SocketOptions::subscribe_events].
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
-    /// A change of an association: [`Notification::AssociationChange`].
+    /// An association started or ended: [`Notification::AssociationChange`].
     Association = 0x8001,
 
-    /// A change of a path to the peer: [`Notification::PeerAddressChange`].
+    /// A path to the peer changed state: [`Notification::PeerAddressChange`].
     Address = 0x8002,
 
-    /// An ERROR chunk of the peer: [`Notification::RemoteError`].
+    /// The peer reports an error: [`Notification::RemoteError`].
     PeerError = 0x8004,
 
     /// The peer shuts the association down: [`Notification::Shutdown`].
     Shutdown = 0x8005,
 
-    /// A message whose delivery in parts was given up: [`Notification::PartialDelivery`].
+    /// The rest of a long message will not come: [`Notification::PartialDelivery`].
     PartialDelivery = 0x8006,
 
-    /// Nothing left to send or to retransmit: [`Notification::SenderDry`].
+    /// Everything was sent and acknowledged: [`Notification::SenderDry`].
     SenderDry = 0x8009,
 
-    /// A message could not be delivered: [`Notification::SendFailure`].
+    /// A message was not delivered: [`Notification::SendFailure`].
     SendFailure = 0x800d,
 }
 
-/// Association Change States
+/// What happened to an association, in an [`AssociationChange`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AssocChangeState {
-    /// SCTP communication up.
+    /// The association is up.
     CommUp,
 
-    /// SCTP communication lost: the peer aborted the association or became unreachable.
+    /// The association was lost: the peer aborted it, or no longer answers.
     CommLost,
 
-    /// SCTP communication restarted.
+    /// The peer started the association again.
     Restart,
 
-    /// Shutdown complete: the association ended gracefully.
+    /// The association was shut down.
     ShutdownComplete,
 
-    /// Cannot start association.
+    /// The association could not start.
     CannotStartAssoc,
 
-    /// A state unknown to this crate; its kernel value is preserved.
+    /// A state that this crate does not know, with its number in the kernel.
     Unknown(u16),
 }
 
@@ -757,39 +749,39 @@ impl AssocChangeState {
     }
 }
 
-/// State of an association (`enum sctp_sstat_state`, RFC 9260 Section 4).
+/// The state of an association, in a [`ConnStatus`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConnState {
-    /// No association.
+    /// There is no association.
     #[default]
     Empty,
 
-    /// Closed.
+    /// The association is closed.
     Closed,
 
-    /// INIT sent.
+    /// The connection request (INIT) was sent.
     CookieWait,
 
-    /// COOKIE ECHO sent.
+    /// The second connection message (COOKIE ECHO) was sent.
     CookieEchoed,
 
-    /// Established: messages can be exchanged.
+    /// The association is up.
     Established,
 
-    /// Shutdown requested locally, waiting for outstanding data to be acknowledged.
+    /// This side shuts down, and waits until the peer has received everything.
     ShutdownPending,
 
-    /// SHUTDOWN sent.
+    /// This side has sent SHUTDOWN.
     ShutdownSent,
 
-    /// SHUTDOWN received from the peer.
+    /// The peer has sent SHUTDOWN.
     ShutdownReceived,
 
-    /// SHUTDOWN ACK sent.
+    /// This side has answered the SHUTDOWN of the peer.
     ShutdownAckSent,
 
-    /// A state unknown to this crate; its kernel value is preserved.
+    /// A state that this crate does not know, with its number in the kernel.
     Unknown(i32),
 }
 
@@ -810,24 +802,23 @@ impl ConnState {
     }
 }
 
-/// The state of a path to the peer (`enum sctp_spinfo_state`).
+/// The state of a path to the peer, in a [`PeerAddress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PathState {
-    /// Unreachable: its retransmissions went past the limit of the path.
+    /// The path does not work: the retransmission limit was reached.
     Inactive,
 
-    /// Potentially failed: retransmissions went past the threshold of RFC 7829, and the
-    /// association prefers another path.
+    /// The path may have failed. Linux prefers another one.
     PotentiallyFailed,
 
-    /// Reachable.
+    /// The path works.
     Active,
 
-    /// Not yet confirmed by a heartbeat: the association does not send data on it.
+    /// The peer has not answered at this address yet. No data is sent there.
     Unconfirmed,
 
-    /// A state unknown to this crate; its kernel value is preserved.
+    /// A state that this crate does not know, with its number in the kernel.
     Unknown(i32),
 }
 
@@ -843,60 +834,58 @@ impl PathState {
     }
 }
 
-/// PeerAddress: one path to the peer (`struct sctp_paddrinfo`, RFC 6458 Section 8.2.2), as
-/// [`ConnectedSocket::paths`][crate::ConnectedSocket::paths] and
-/// [`peer_address_info`][crate::SocketOptions::peer_address_info] read it.
+/// A path to the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeerAddress {
-    /// Association of the path.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// The peer's address.
+    /// The address of the peer.
     pub address: std::net::SocketAddr,
 
-    /// State of the path.
+    /// The state of the path.
     pub state: PathState,
 
-    /// Congestion window in octets.
+    /// The congestion window, in octets.
     pub cwnd: u32,
 
-    /// Smoothed round-trip time, in milliseconds.
+    /// The smoothed round-trip time, in milliseconds.
     pub srtt: u32,
 
-    /// Retransmission timeout in milliseconds.
+    /// The retransmission timeout, in milliseconds.
     pub rto: u32,
 
-    /// Path MTU in octets.
+    /// The path MTU, in octets.
     pub mtu: u32,
 }
 
-/// ConnStatus: status of an association (`SCTP_STATUS`, RFC 6458 Section 8.2.1).
+/// The status of an association.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnStatus {
-    /// Association ID.
+    /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// State of the association.
+    /// The state of the association.
     pub state: ConnState,
 
-    /// The peer's receive window in octets.
+    /// The receive window of the peer, in octets.
     pub rwnd: u32,
 
-    /// Number of DATA chunks sent and not yet acknowledged.
+    /// The number of data chunks sent and not yet acknowledged.
     pub unacked_data: u16,
 
-    /// Number of DATA chunks received and not yet read.
+    /// The number of data chunks received and not yet read.
     pub pending_data: u16,
 
-    /// Number of inbound streams: the peer sends on streams below it.
+    /// The number of streams that the peer can send on.
     pub instreams: u16,
 
-    /// Number of outbound streams: [`SendOptions::stream`] must be below it.
+    /// The number of streams that this side can send on. They are numbered from 0.
     pub outstreams: u16,
 
-    /// Size in octets above which a message is fragmented.
+    /// The size above which a message is sent in several chunks, in octets.
     pub fragmentation_pt: u32,
 
     /// The primary path to the peer.

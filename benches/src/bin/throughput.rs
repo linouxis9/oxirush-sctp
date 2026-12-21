@@ -1,25 +1,13 @@
-//! Messages a second through SCTP associations over loopback: many small messages, as NGAP
-//! has, sent by one thread and received by another, each with a runtime of its own.
+//! Messages a second over the loopback interface, from one thread to another.
 //!
 //! ```sh
 //! cargo run --release --bin throughput -- pair 200 1000000 1 64
 //! ```
 //!
-//! The arguments are the scenario, the octets of a message, the messages, the associations
-//! and the batch. A batch of 1 is `send` and `recv`, one message a call; a larger one is
-//! `send_many` and `recv_many`, up to that many a call; `64:1` is a batch of 64 for the
-//! senders and of 1 for the receivers. `driver:64` sends through the writer of a driver
-//! (`oxirush_sctp::driver`), one message a `Writer::send`, in `pair` and `from-endpoint`.
-//! The scenarios:
+//! The arguments are the scenario, the octets of a message, the number of messages, the number of
+//! associations and the messages in one call. The README of the benchmarks explains each.
 //!
-//! - `pair`: one association, from a connected socket to another;
-//! - `to-endpoint`: one connected socket for each association, which send in turns, to one
-//!   endpoint, which receives;
-//! - `from-endpoint`: one endpoint, which sends to its associations in turns, to a connected
-//!   socket for each, which receive.
-//!
-//! It prints the messages a second, the time and the CPU time of the process a message, user
-//! and system, from when the associations are up.
+//! It prints the messages a second, and the time and the CPU time of one message.
 
 use oxirush_sctp::driver::{self, DriverConfig, OnOverload};
 use oxirush_sctp::{
@@ -32,10 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::sync::Notify;
 
-/// The messages that the senders have ahead of the receivers at most, all associations
-/// together: past it a sender waits. Without it, senders that are faster than the receiver
-/// fill its receive buffer, Linux drops what comes past it, and the run times retransmission
-/// timeouts of a second instead of calls.
+/// How many messages the senders can be ahead of the receivers. Without a limit, Linux drops
+/// packets when the receive buffer is full, and the run measures retransmissions.
 const WINDOW: usize = 4096;
 
 /// What the receivers have received, which the senders wait on.
@@ -133,10 +119,8 @@ fn new_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// The receive buffer of every socket, 4 MiB, which Linux doubles if `net.core.rmem_max` lets
-/// it. Linux counts several times the octets of a small message against it, and drops what
-/// comes past it, for a retransmission timeout of a second: with the default of 208 KiB, an
-/// endpoint that reads one message a call falls behind 100 senders by that much.
+/// The receive buffer of every socket. The default of 208 KiB is too small: an endpoint that
+/// reads one message in each call falls behind 100 senders, and Linux drops packets.
 const RECEIVE_BUFFER: usize = 4 << 20;
 
 /// A listening socket of each kind on 127.0.0.1.

@@ -1,4 +1,4 @@
-//! SCTP socket creation and consuming role transitions.
+//! `Socket`: a new socket, before it listens or connects.
 use crate::internal::{SocketCore, sys};
 use crate::{
     BindxFlags, ConnectedSocket, Listener, OneToManyEndpoint, SocketOptions, SocketToAssociation,
@@ -6,7 +6,12 @@ use crate::{
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
-/// An SCTP socket before it becomes a listener, association or one-to-many endpoint.
+/// A new SCTP socket, before it listens or connects.
+///
+/// Set its options and bind it first. Then turn it into a [`Listener`], a [`ConnectedSocket`] or a
+/// [`OneToManyEndpoint`].
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -28,7 +33,6 @@ pub struct Socket {
     core: SocketCore,
 }
 
-/// The local address and the descriptor.
 impl std::fmt::Debug for Socket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Socket")
@@ -39,47 +43,67 @@ impl std::fmt::Debug for Socket {
 }
 
 impl Socket {
-    /// Create a nonblocking, close-on-exec IPv4 socket registered with Tokio.
+    /// Creates an IPv4 socket.
     ///
-    /// Without SCTP in the kernel (`modprobe sctp`) this fails with `EPROTONOSUPPORT`, or
-    /// `ESOCKTNOSUPPORT` for a one-to-many socket.
+    /// # Errors
+    ///
+    /// - `EPROTONOSUPPORT`, or `ESOCKTNOSUPPORT` for a one-to-many socket: the kernel has no SCTP. Run
+    ///   `modprobe sctp`.
     ///
     /// # Panics
     ///
-    /// Outside a Tokio runtime with the I/O driver enabled.
+    /// Panics outside a Tokio runtime with the I/O driver enabled.
     pub fn new_v4(style: SocketToAssociation) -> std::io::Result<Self> {
         Ok(Self {
             core: SocketCore::new(libc::AF_INET, style)?,
         })
     }
 
-    /// Create a nonblocking, close-on-exec IPv6 socket registered with Tokio.
-    /// Linux IPv6 sockets also support IPv4 addresses unless `IPV6_V6ONLY` is enabled.
-    /// It fails and panics as [`new_v4`][Self::new_v4] does.
+    /// Creates an IPv6 socket.
+    ///
+    /// It also handles IPv4 addresses, unless you set `IPV6_V6ONLY` on it.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`new_v4`][Self::new_v4].
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime with the I/O driver enabled.
     pub fn new_v6(style: SocketToAssociation) -> std::io::Result<Self> {
         Ok(Self {
             core: SocketCore::new(libc::AF_INET6, style)?,
         })
     }
 
-    /// Borrow configuration of this socket. Settings survive consuming role transitions.
+    /// Returns the options of the socket.
+    ///
+    /// The socket keeps them when it becomes a listener, an association or an endpoint.
     pub fn options(&self) -> SocketOptions<'_> {
         SocketOptions { core: &self.core }
     }
 
-    /// Bind one local address.
+    /// Binds the socket to one address.
+    ///
+    /// With port 0, the kernel chooses a port.
     pub fn bind(&self, addr: SocketAddr) -> std::io::Result<()> {
         self.bindx(&[addr], BindxFlags::Add)
     }
 
-    /// The local address as `getsockname` reports it, with the port the kernel chose for port 0:
-    /// one of several bound addresses, or the wildcard address when bound to it or not bound.
-    /// [`local_addrs`][Self::local_addrs] lists them all.
+    /// Returns the local address.
+    ///
+    /// This is one of the addresses if there are several, and the wildcard address if the socket is
+    /// bound to it or is not bound. [`local_addrs`][Self::local_addrs] returns all of them.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         sys::local_addr(self.as_fd())
     }
 
-    /// Add or remove local addresses (`sctp_bindx`, RFC 6458 section 9.1).
+    /// Adds local addresses to the socket, or removes them.
+    ///
+    /// All the addresses must have the same port. With port 0, the kernel chooses one port for all of
+    /// them.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -100,13 +124,19 @@ impl Socket {
         sys::sctp_bindx_internal(self.as_fd(), addrs, flags)
     }
 
-    /// The addresses that the socket is bound to.
+    /// Returns the addresses that the socket is bound to.
     pub fn local_addrs(&self) -> std::io::Result<Vec<SocketAddr>> {
         sys::sctp_getladdrs_internal(self.as_fd(), 0)
     }
 
-    /// Become a one-to-one accepting listener. A one-to-many socket returns `InvalidInput`
-    /// before listening; use [`into_endpoint`][Self::into_endpoint] for that role.
+    /// Starts to listen, and returns the listener.
+    ///
+    /// `backlog` is the number of associations that can wait to be accepted.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput`: the socket is one-to-many. Use [`into_endpoint`][Self::into_endpoint].
+    /// - Any error of the kernel, such as `AddrInUse`.
     pub fn listen(self, backlog: i32) -> std::io::Result<Listener> {
         self.core
             .require_style(SocketToAssociation::OneToOne, "listen")?;
@@ -114,18 +144,25 @@ impl Socket {
         Ok(Listener::from_core(self.core))
     }
 
-    /// Become a one-to-many endpoint supporting incoming and outgoing associations.
+    /// Turns a one-to-many socket into an endpoint.
     ///
-    /// A one-to-one socket returns `InvalidInput`. This listens with the supplied backlog. The
-    /// endpoint keeps this socket's registered descriptor and receive limit. A failure closes
-    /// it.
+    /// The endpoint accepts associations, and can start others. `backlog` is the number of associations
+    /// that can wait to be accepted.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput`: the socket is one-to-one. Use [`listen`][Self::listen] or
+    ///   [`connect`][Self::connect].
+    /// - Any error of the kernel, such as `AddrInUse`.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> std::io::Result<()> {
     /// use oxirush_sctp::{Socket, SocketToAssociation};
     ///
-    /// // One socket for every association, as an AMF may have for its gNBs
+    /// // One socket for all the associations
     /// let socket = Socket::new_v4(SocketToAssociation::OneToMany)?;
     /// socket.bind("127.0.0.1:0".parse().unwrap())?;
     /// let endpoint = socket.into_endpoint(16)?;
@@ -148,8 +185,21 @@ impl Socket {
         Ok(OneToManyEndpoint::from_core(self.core))
     }
 
-    /// Establish one association, consuming a one-to-one socket. Dropping the returned future
-    /// closes it. Success leaves any association notification queued for `recv`.
+    /// Connects to `addr`, and returns when the association is up.
+    ///
+    /// If the socket is not bound, it offers every address of the host to the peer. Call
+    /// [`bind`][Self::bind] first to offer one address only.
+    ///
+    /// If you drop the future, the socket is closed.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput`: the socket is one-to-many, or `addr` is an IPv6 address and the socket is
+    ///   IPv4.
+    /// - `ConnectionRefused`: no socket listens at `addr`.
+    /// - `TimedOut`: the peer does not answer.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -160,7 +210,7 @@ impl Socket {
     /// socket.bind("127.0.0.1:0".parse()?)?;
     /// let listener = socket.listen(5)?;
     ///
-    /// // A gNB connects to its AMF: the association is up when `connect` returns
+    /// // The association is up when `connect` returns
     /// let gnb = Socket::new_v4(SocketToAssociation::OneToOne)?;
     /// let association = gnb.connect(listener.local_addr()?).await?;
     /// assert_eq!(association.peer_addrs()?, [listener.local_addr()?]);
@@ -172,9 +222,19 @@ impl Socket {
         self.connectx(&[addr]).await
     }
 
-    /// Establish one multihomed association. Completes only once established, or returns the
-    /// kernel failure reason. One-to-many sockets return `InvalidInput`; their endpoint's
-    /// [`connect`][OneToManyEndpoint::connect] initiates associations without consuming it.
+    /// Connects to a peer that has several addresses.
+    ///
+    /// The association is up when this returns. It uses the other addresses if one fails. All the
+    /// addresses must have the same port.
+    ///
+    /// If you drop the future, the socket is closed.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`connect`][Self::connect], and `InvalidInput` if `addrs` is empty or the ports
+    /// differ.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -201,7 +261,7 @@ impl Socket {
     }
 }
 
-/// The owned descriptor must remain nonblocking; additional options can be set through it.
+/// Keep the descriptor nonblocking.
 impl AsRawFd for Socket {
     fn as_raw_fd(&self) -> RawFd {
         self.core.as_raw_fd()

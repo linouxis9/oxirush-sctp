@@ -1095,10 +1095,8 @@ mod tests {
         );
     }
 
-    /// A message of a batch goes with `MSG_MORE` when the next is to a stream that the
-    /// association has, and not when the next is to one that it lacks, which the kernel
-    /// refuses: nothing that it took is held back for that one. A batch that sent nothing
-    /// and tried again would loop for good: the test has a thread of its own.
+    /// The message before one that the kernel refuses is sent without `MSG_MORE`: nothing is
+    /// held back. A batch that sends nothing would loop for ever, so the test is bounded.
     #[test]
     fn a_message_before_one_to_a_stream_that_the_association_lacks_is_not_held() {
         crate::bounded(|| async {

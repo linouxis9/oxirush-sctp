@@ -11,12 +11,16 @@ Say in the report:
 
 - the version or the commit of the crate, the Rust version, the target and
   the Linux version;
-- the calls, and what the peer sends, that show the problem, as a test or a
-  short program when you can;
-- what happens and what you expected: a read or a write out of bounds, a
-  descriptor that leaks or is closed twice, a message that is cut, joined to
-  another or given to the wrong association, memory that a peer can make
-  grow without bound.
+- the calls that show the problem and what the peer sends, as a test or a
+  short program if you can;
+- what happens and what you expected.
+
+Examples of a vulnerability:
+
+- a read or a write out of bounds;
+- a descriptor that leaks or is closed twice;
+- a message that is cut, joined to another or given to the wrong association;
+- a peer that can make the memory grow without limit.
 
 The answer comes in the report itself. A fix is released as a new version
 of the crate, with an advisory that credits you unless you ask otherwise.
@@ -29,7 +33,6 @@ Fixes go into the latest release. An older version gets none.
 
 ## What to know before reporting
 
-The crate calls the SCTP sockets of the Linux kernel through `libc`, in
-`unsafe` code: most of it is under `src/internal/sys/`. The protocol itself
-is the kernel's: report a defect of the SCTP implementation to the Linux
-kernel. The crate has not had a security audit.
+The crate calls the SCTP sockets of the Linux kernel in `unsafe` code. Most of
+it is in `src/internal/sys/`. Report a defect of the SCTP protocol itself to
+the Linux kernel. The crate has not had a security audit.

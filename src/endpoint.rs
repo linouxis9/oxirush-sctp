@@ -1,4 +1,4 @@
-//! One-to-many SCTP association endpoint.
+//! `OneToManyEndpoint`: a socket with many associations.
 use crate::internal::{SocketCore, sys};
 use crate::types::internal::SndInfoWire;
 use crate::{
@@ -9,12 +9,19 @@ use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::task::{Context, Poll};
 
-/// A socket sharing I/O across multiple incoming and outgoing associations.
+/// A socket with many associations.
 ///
-/// Created by [`Socket::into_endpoint`][crate::Socket::into_endpoint]. Each message names its
-/// association ([`ReceivedData::assoc_id`][crate::ReceivedData::assoc_id]).
-/// Subscribe to association events before connecting to observe establishment and failure.
-/// Each association can be peeled into its own [`ConnectedSocket`]; this type never accepts.
+/// [`Socket::into_endpoint`][crate::Socket::into_endpoint] creates it. It accepts every association
+/// by itself. Each message has the ID of its association
+/// ([`ReceivedData::assoc_id`][crate::ReceivedData]).
+///
+/// To learn when an association starts or ends, subscribe to
+/// [`Event::Association`][crate::Event::Association]. An endpoint reports it in no other way.
+///
+/// The associations share the buffers of the socket, so one slow peer can block the others. With a
+/// [`Listener`][crate::Listener], each association has its own buffers.
+///
+/// # Examples
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -28,24 +35,17 @@ use std::task::{Context, Poll};
 /// # let client = client.connect(endpoint.local_addr()?).await?;
 /// # client.send(b"request", SendOptions::default()).await?;
 ///
-/// // Answer a message on the association it came from.
+/// // Answer on the association of the message
 /// if let NotificationOrData::Data(message) = endpoint.recv().await? {
 ///     endpoint.send(message.assoc_id, b"answer", SendOptions::new()).await?;
 /// }
 /// # Ok(())
 /// # }
 /// ```
-///
-/// ```compile_fail
-/// fn accept_endpoint(endpoint: &oxirush_sctp::OneToManyEndpoint) {
-///     let _ = endpoint.accept();
-/// }
-/// ```
 pub struct OneToManyEndpoint {
     core: SocketCore,
 }
 
-/// The local address and the descriptor.
 impl std::fmt::Debug for OneToManyEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OneToManyEndpoint")
@@ -56,39 +56,51 @@ impl std::fmt::Debug for OneToManyEndpoint {
 }
 
 impl OneToManyEndpoint {
-    /// Borrow shared socket configuration.
+    /// Returns the options of the socket.
     pub fn options(&self) -> SocketOptions<'_> {
         SocketOptions { core: &self.core }
     }
 
-    /// Initiate an outgoing, possibly multihomed association without consuming the endpoint.
-    /// Returns before establishment; [`Event::Association`][crate::Event::Association]
-    /// notifications report the result. The returned ID selects a subsequent send.
+    /// Starts an association, and returns its ID.
+    ///
+    /// `addrs` are the addresses of one peer. This does not wait for the association. Subscribe to
+    /// [`Event::Association`][crate::Event::Association] to learn whether it comes up.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput`: `addrs` is empty, the ports differ, or an address is IPv6 and the socket is
+    ///   IPv4.
+    /// - Any error of the kernel, for example if the endpoint already has an association with this
+    ///   peer.
     pub fn connect(&self, addrs: &[SocketAddr]) -> std::io::Result<AssociationId> {
         sys::initiate_connect(self.as_fd(), addrs)
     }
 
-    /// Receive a complete record or notification. Cancellation retains partial delivery.
+    /// Receives the next message or notification of any association.
     ///
-    /// The parts of a message come one after the other, as Linux has it by default
-    /// (`SCTP_FRAGMENT_INTERLEAVE` 0): while a long message of one association comes in
-    /// parts, the messages of the others wait. Records over `options().max_message_size()`
-    /// are drained before reporting `InvalidData`.
+    /// A message is always whole. If you drop the future, no message is lost.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData`: a message was longer than [`max_message_size`][SocketOptions::max_message_size],
+    /// and was discarded. The next call returns the next message.
     pub async fn recv(&self) -> std::io::Result<NotificationOrData> {
         // A one-to-many socket has no end of stream: its associations end in notifications
         self.core.recv().await?.ok_or_else(shut_down)
     }
 
-    /// [`recv`][Self::recv] as a poll, for a `Stream` or a future of one's own: `Pending`
-    /// until the socket is readable, and the waker of `cx` is woken then.
+    /// Polls for the next message or notification, as [`recv`][Self::recv] waits for it.
+    ///
+    /// Only the task of the last call is woken.
     pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<std::io::Result<NotificationOrData>> {
         self.core
             .poll_recv(cx)
             .map(|received| received?.ok_or_else(shut_down))
     }
 
-    /// [`send`][Self::send] as a poll: `Pending` until the send buffer has room, and the
-    /// waker of `cx` is woken then.
+    /// Polls to send a message, as [`send`][Self::send] sends it.
+    ///
+    /// Only the task of the last call is woken.
     pub fn poll_send(
         &self,
         cx: &mut Context<'_>,
@@ -99,7 +111,9 @@ impl OneToManyEndpoint {
         self.core.poll_send(cx, None, assoc_id, payload, options)
     }
 
-    /// [`send_to`][Self::send_to] as a poll, as [`poll_send`][Self::poll_send] is.
+    /// Polls to send a message, as [`send_to`][Self::send_to] sends it.
+    ///
+    /// Only the task of the last call is woken.
     pub fn poll_send_to(
         &self,
         cx: &mut Context<'_>,
@@ -110,9 +124,16 @@ impl OneToManyEndpoint {
         self.core.poll_send(cx, Some(address), 0, payload, options)
     }
 
-    /// Send a message on association `assoc_id`, waiting for room in the send buffer. An
-    /// association that the endpoint does not have is the error of the kernel, `EPIPE`.
-    /// Dropping the future before completion sends no part of the message.
+    /// Sends a message on the association `assoc_id`.
+    ///
+    /// It waits while the send buffer is full. If you drop the future before it completes, nothing is
+    /// sent.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput`: the payload is empty, the association does not have the stream, or the message
+    ///   is longer than the send buffer.
+    /// - `BrokenPipe`: the endpoint does not have the association.
     pub async fn send(
         &self,
         assoc_id: AssociationId,
@@ -122,8 +143,13 @@ impl OneToManyEndpoint {
         self.core.send(None, assoc_id, payload, options).await
     }
 
-    /// Send a message to a peer address. A new association may be created by the kernel
-    /// when no existing association matches. Cancellation before completion sends no fragment.
+    /// Sends a message to an address.
+    ///
+    /// If the endpoint has no association with this address, the kernel starts one.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the payload is empty, or the message is longer than the send buffer.
     pub async fn send_to(
         &self,
         address: SocketAddr,
@@ -133,11 +159,11 @@ impl OneToManyEndpoint {
         self.core.send(Some(address), 0, payload, options).await
     }
 
-    /// Send several messages, each on its association, in a few system calls: a prefix of
-    /// `messages`, which is all of them unless the send buffer filled, after waiting for room
-    /// for the first. The number sent. The messages of an association that follow one
-    /// another in `messages` are bundled, as
-    /// [`ConnectedSocket::send_many`][crate::ConnectedSocket::send_many] has it.
+    /// Sends several messages, and returns how many were sent.
+    ///
+    /// Each message has the ID of its association. It works as
+    /// [`ConnectedSocket::send_many`][crate::ConnectedSocket::send_many] does. Group the messages of
+    /// one association: the kernel can then put them in one packet.
     pub async fn send_many(
         &self,
         messages: &[(AssociationId, &[u8], SendOptions)],
@@ -145,9 +171,14 @@ impl OneToManyEndpoint {
         self.core.send_many(messages).await
     }
 
-    /// Receive the messages and notifications that the kernel holds of every association,
-    /// up to `limit`, in one system call, and append them to `out`, waiting for the first:
-    /// how many were appended. They are whole, as [`recv`][Self::recv] returns them.
+    /// Receives up to `limit` messages and notifications of any association, and returns how many.
+    ///
+    /// It waits for the first one, and appends them to `out`.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`recv`][Self::recv]. If a message was too long, the messages before it are
+    /// returned first, and the next call returns the error.
     pub async fn recv_many(
         &self,
         out: &mut Vec<NotificationOrData>,
@@ -158,26 +189,35 @@ impl OneToManyEndpoint {
         self.core.recv_many(out, limit).await
     }
 
-    /// Shut one association down: what was sent is delivered first, and the peer then learns
-    /// of the end. Subscribe to [`Event::Association`][crate::Event::Association] to learn
-    /// when it is complete.
+    /// Shuts one association down. What you sent is delivered first.
+    ///
+    /// This does not wait. Subscribe to [`Event::Association`][crate::Event::Association] to learn when
+    /// the association has ended.
     pub fn shutdown(&self, assoc_id: AssociationId) -> std::io::Result<()> {
         let info = SndInfoWire::control(crate::consts::SCTP_EOF, assoc_id);
         sys::sctp_sendmsg_once(self.as_fd(), None, &[], info)
     }
 
-    /// Abort one association: its peer learns of it at once, with `reason` as the reason of
-    /// a user-initiated abort, and what was not delivered is lost on both sides.
+    /// Aborts one association. Messages that were not delivered are lost.
+    ///
+    /// The peer gets `reason` in its notification
+    /// ([`AssociationChange::info`][crate::AssociationChange]).
     pub fn abort(&self, assoc_id: AssociationId, reason: &[u8]) -> std::io::Result<()> {
         let info = SndInfoWire::control(crate::consts::SCTP_ABORT, assoc_id);
         sys::sctp_sendmsg_once(self.as_fd(), None, reason, info)
     }
 
-    /// Move an association and its queued messages into a separate one-to-one socket.
+    /// Moves an association to its own socket.
     ///
-    /// A partially delivered record already belongs to this endpoint, not to the kernel.
-    /// Peeling that association during partial delivery returns `InvalidInput`; finish or drain
-    /// its record first. The returned association inherits this endpoint's receive limit.
+    /// Messages that you have not received yet move with it.
+    ///
+    /// # Errors
+    ///
+    /// - `NotFound`: the endpoint does not have the association.
+    /// - `InvalidInput`: the endpoint has received a part of a message of this association. Receive the
+    ///   whole message first.
+    ///
+    /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
@@ -191,7 +231,7 @@ impl OneToManyEndpoint {
     /// let peer = peer.connect(endpoint.local_addr()?).await?;
     /// peer.send(b"ping", SendOptions::new()).await?;
     ///
-    /// // The association of the first message gets a socket of its own
+    /// // Give the association of the message its own socket
     /// let NotificationOrData::Data(message) = endpoint.recv().await? else { unreachable!() };
     /// let association = endpoint.peeloff(message.assoc_id)?;
     /// association.send(b"pong", SendOptions::new()).await?;
@@ -204,35 +244,41 @@ impl OneToManyEndpoint {
         Ok(ConnectedSocket::from_core(self.core.peeloff(assoc_id)?))
     }
 
-    /// The local address as `getsockname` reports it, with the port the kernel chose for port 0:
-    /// one of several bound addresses, or the wildcard address when bound to it or not bound.
-    /// [`local_addrs`][Self::local_addrs] lists them all.
+    /// Returns the local address.
+    ///
+    /// This is one of the addresses if there are several, and the wildcard address if the socket is
+    /// bound to it or is not bound. [`local_addrs`][Self::local_addrs] with the ID 0 returns all of
+    /// them.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         sys::local_addr(self.as_fd())
     }
 
-    /// Add or remove local addresses across associations, subject to kernel ASCONF policy.
+    /// Adds local addresses to the endpoint and its associations, or removes them.
+    ///
+    /// The peers learn of the change only if the kernel allows it (`net.sctp.addip_enable`).
     pub fn bindx(&self, addrs: &[SocketAddr], flags: BindxFlags) -> std::io::Result<()> {
         sys::sctp_bindx_internal(self.as_fd(), addrs, flags)
     }
 
-    /// Query an association's peer addresses.
+    /// Returns the addresses of the peer of an association.
     pub fn peer_addrs(&self, assoc_id: AssociationId) -> std::io::Result<Vec<SocketAddr>> {
         sys::sctp_getpaddrs_internal(self.as_fd(), assoc_id)
     }
 
-    /// Query association local addresses; zero selects the endpoint's bound addresses.
+    /// Returns the local addresses of an association.
+    ///
+    /// With the ID 0, returns the addresses that the endpoint is bound to.
     pub fn local_addrs(&self, assoc_id: AssociationId) -> std::io::Result<Vec<SocketAddr>> {
         sys::sctp_getladdrs_internal(self.as_fd(), assoc_id)
     }
 
-    /// Query one association's connection status.
+    /// Returns the status of an association.
     pub fn status(&self, assoc_id: AssociationId) -> std::io::Result<ConnStatus> {
         sys::sctp_get_status_internal(self.as_fd(), assoc_id)
     }
 
-    /// Each path of association `assoc_id`, as
-    /// [`ConnectedSocket::paths`][crate::ConnectedSocket::paths] reads them.
+    /// Returns the state of each path of an association. There is one path for each address of the
+    /// peer.
     pub fn paths(&self, assoc_id: AssociationId) -> std::io::Result<Vec<crate::PeerAddress>> {
         self.peer_addrs(assoc_id)?
             .into_iter()
@@ -253,7 +299,7 @@ fn shut_down() -> std::io::Error {
     )
 }
 
-/// The owned descriptor must remain nonblocking; additional options can be set through it.
+/// Keep the descriptor nonblocking.
 impl AsRawFd for OneToManyEndpoint {
     fn as_raw_fd(&self) -> RawFd {
         self.core.as_raw_fd()
