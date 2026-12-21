@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+Version 0.2.0 can lose messages. Update if you use one of these calls:
+
+| Call | What 0.2.0 can lose |
+|------|------------------|
+| `ConnectedSocket::close` | The last messages that you sent, if the peer shut down first |
+| `recv_many`, `Reader::recv` of a driver | The last messages from the peer, if it then aborts |
+| `Socket::connect` | What the peer sent, if it ends the association at once |
+| `Writer::send` of a driver | A message for which it returned `Ok`, if the association ends meanwhile |
+| Dropping a `Writer` and its `Reader` | The last messages that you sent, if you have not read everything |
+
+With 0.2.0, `send`, `send_many`, `recv`, `recv_many` and `accept` can also wait for ever.
+
+### Added
+
+- `close` of a driver's `Writer` ends the association once the peer has received everything. It fails
+  if a message was lost. With 0.2.0, let the peer end the association: read until the `Reader` returns
+  `None`, then drop it.
+- `shutdown` of an endpoint's `Writer` ends one association, after the messages that you queued for it.
+
 ### Fixed
 
 Messages that were lost:

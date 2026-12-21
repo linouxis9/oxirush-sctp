@@ -16,6 +16,7 @@
 //! # async fn main() -> std::io::Result<()> {
 //! use oxirush_sctp::driver::{self, DriverConfig};
 //! use oxirush_sctp::{NotificationOrData, SendOptions, Socket, SocketToAssociation};
+//! use std::time::Duration;
 //!
 //! let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
 //! socket.bind("127.0.0.1:0".parse().unwrap())?;
@@ -35,6 +36,9 @@
 //!         other => panic!("{other:?}"),
 //!     }
 //! }
+//!
+//! writer.close(Duration::from_secs(5)).await?;
+//! assert!(reader.recv().await.is_none());
 //! # Ok(())
 //! # }
 //! ```
@@ -64,20 +68,27 @@
 //! - The message is longer than the send buffer of the socket.
 //! - The association has ended.
 //!
-//! [`Overload::failed`] counts the dropped messages.
+//! [`Overload::failed`] counts the dropped messages, and [`Writer::close`] fails after one.
 //!
-//! The socket is closed when you have dropped the [`Reader`] and every writer. If it has unread
-//! messages, Linux aborts the association, and messages that were sent can be lost. To avoid this,
-//! keep the reader until the peer has closed.
+//! # Closing
+//!
+//! [`Writer::close`] sends what is queued, and returns when the peer has received everything. The
+//! writer of an endpoint has [`shutdown`][Writer::shutdown], which ends one association in the same
+//! way.
 
+use crate::internal::lock;
 use crate::{AssociationId, ConnectedSocket, NotificationOrData, OneToManyEndpoint, SendOptions};
 use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
 use std::marker::PhantomData;
+use std::net::Shutdown;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::task::JoinHandle;
 
 /// The sockets that [`spawn`] accepts: [`ConnectedSocket`] and [`OneToManyEndpoint`].
 pub trait Batched: sealed::Sealed + Send + Sync + 'static {}
@@ -182,7 +193,8 @@ pub enum SendError {
     Overloaded,
     /// The queue is full. Only `try_send` returns this.
     Full,
-    /// The association has ended or the socket has failed. The value is the error of the socket.
+    /// The association has ended, the socket has failed, or [`Writer::close`] was called. The value
+    /// is the error of the socket, or `BrokenPipe` after `close`.
     Closed(std::io::Error),
     /// The message is empty. SCTP has no empty messages.
     Empty,
@@ -248,11 +260,21 @@ pub struct Overload {
     pub failed: u64,
 }
 
+/// An error that several calls return.
+type Reason = (std::io::ErrorKind, String);
+
+/// How the writer's task ended, once it has.
+type Ended = Option<Result<(), Reason>>;
+
+fn error_of((kind, text): Reason) -> std::io::Error {
+    std::io::Error::new(kind, text)
+}
+
 /// What the writer's task and the writers share.
 struct Shared {
     config: DriverConfig,
     queue: Mutex<VecDeque<Queued>>,
-    /// Woken when a message is queued, or the last writer goes.
+    /// Woken when a message is queued, a writer closes, or the last one goes.
     queued: Notify,
     /// Octets of room in the queue.
     room: Semaphore,
@@ -267,8 +289,11 @@ struct Shared {
     failed: AtomicU64,
     /// What the last complete interval had.
     window: Mutex<Window>,
-    /// Why the writer stopped.
-    closed: Mutex<Option<(std::io::ErrorKind, String)>>,
+    /// Why nothing more is queued: the association has ended, or a writer closes. It changes
+    /// while `queue` is held.
+    closed: Mutex<Option<Reason>>,
+    /// The earliest deadline of the writers that close.
+    deadline: watch::Sender<Option<tokio::time::Instant>>,
     writers: AtomicUsize,
 }
 
@@ -289,6 +314,7 @@ impl Shared {
             failed: AtomicU64::new(0),
             window: Mutex::new(Window::default()),
             closed: Mutex::new(None),
+            deadline: watch::Sender::new(None),
             writers: AtomicUsize::new(1),
         }
     }
@@ -297,22 +323,76 @@ impl Shared {
     // room back.
     fn left(&self, sent: usize, octets: usize, lost: &[Queued]) {
         let octets = octets + lost.iter().map(|message| message.permits).sum::<usize>();
+        let lost = lost.iter().filter(|one| !one.is_shutdown()).count();
         self.sent.fetch_add(sent as u64, Ordering::Relaxed);
-        self.failed.fetch_add(lost.len() as u64, Ordering::Relaxed);
-        self.length.fetch_sub(sent + lost.len(), Ordering::AcqRel);
+        self.failed.fetch_add(lost as u64, Ordering::Relaxed);
+        self.length.fetch_sub(sent + lost, Ordering::AcqRel);
         self.octets.fetch_sub(octets, Ordering::Relaxed);
         self.room.add_permits(octets);
+    }
+
+    // Queues `message`, unless nothing more is queued.
+    fn queue(&self, message: Queued) -> Result<(), Reason> {
+        let mut queue = lock(&self.queue);
+        if let Some(reason) = &*lock(&self.closed) {
+            return Err(reason.clone());
+        }
+        self.octets.fetch_add(message.permits, Ordering::Relaxed);
+        if !message.is_shutdown() {
+            self.length.fetch_add(1, Ordering::Release);
+        }
+        queue.push_back(message);
+        drop(queue);
+        self.queued.notify_one();
+        Ok(())
+    }
+
+    // Nothing more is queued, for the first `reason`: every `send` that waits fails.
+    fn close(&self, reason: Reason) {
+        let queue = lock(&self.queue);
+        lock(&self.closed).get_or_insert(reason);
+        drop(queue);
+        self.room.close();
+        self.relieved.notify_waiters();
+        self.queued.notify_one();
+    }
+
+    // Returns at the deadline of the writers that close.
+    async fn at_deadline(&self) {
+        let mut changes = self.deadline.subscribe();
+        loop {
+            let deadline = *changes.borrow_and_update();
+            // The sender is not dropped before `self`
+            let changed = changes.changed();
+            match deadline {
+                Some(deadline) => {
+                    if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                        return;
+                    }
+                }
+                None => {
+                    let _ = changed.await;
+                }
+            }
+        }
     }
 }
 
 struct Queued {
     /// 0 on a connected socket.
     assoc_id: AssociationId,
+    /// Empty for the shutdown of an association of an endpoint: SCTP has no empty messages.
     payload: Vec<u8>,
     options: SendOptions,
     since: Instant,
     /// The octets of room that it takes in the queue.
     permits: usize,
+}
+
+impl Queued {
+    fn is_shutdown(&self) -> bool {
+        self.payload.is_empty()
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -328,6 +408,7 @@ struct Window {
 /// messages in the queue are still sent.
 pub struct Writer<S> {
     shared: Arc<Shared>,
+    ended: watch::Receiver<Ended>,
     socket: PhantomData<fn() -> S>,
 }
 
@@ -336,6 +417,7 @@ impl<S> Clone for Writer<S> {
         self.shared.writers.fetch_add(1, Ordering::AcqRel);
         Self {
             shared: self.shared.clone(),
+            ended: self.ended.clone(),
             socket: PhantomData,
         }
     }
@@ -366,7 +448,7 @@ impl Writer<ConnectedSocket> {
     ///
     /// - [`SendError::Overloaded`]: the queue is overloaded, unless you chose [`OnOverload::Wait`].
     /// - [`SendError::Empty`]: the payload is empty.
-    /// - [`SendError::Closed`]: the association has ended.
+    /// - [`SendError::Closed`]: the association has ended, or a clone of the writer was closed.
     ///
     /// # Examples
     ///
@@ -407,9 +489,75 @@ impl Writer<ConnectedSocket> {
     /// - [`SendError::Full`]: the queue is full.
     /// - [`SendError::Overloaded`]: the queue is overloaded, also with [`OnOverload::Wait`].
     /// - [`SendError::Empty`]: the payload is empty.
-    /// - [`SendError::Closed`]: the association has ended.
+    /// - [`SendError::Closed`]: the association has ended, or a clone of the writer was closed.
     pub fn try_send(&self, payload: Vec<u8>, options: SendOptions) -> Result<(), SendError> {
         self.try_queue(0, payload, options)
+    }
+
+    /// Closes the association without losing a message.
+    ///
+    /// It sends what is queued, and waits until the peer has received everything, for `deadline` at
+    /// most. After this call, `send` fails with [`SendError::Closed`] on every clone of the writer.
+    ///
+    /// The [`Reader`] returns the last messages of the peer, then `None`. Go on reading, or drop the
+    /// reader: a peer that still has many messages to send cannot finish otherwise.
+    ///
+    /// If you drop the future, the writer closes all the same. If several clones close, the earliest
+    /// deadline counts.
+    ///
+    /// # Errors
+    ///
+    /// After an error, the peer may not have received every message that `send` accepted.
+    ///
+    /// - `TimedOut`: the association did not end before the deadline, or the peer no longer answers. What
+    ///   is still queued is dropped.
+    /// - `ConnectionReset`: the peer aborted the association.
+    /// - `BrokenPipe`: the peer shut the association down, and queued messages were dropped.
+    /// - `InvalidInput`: a message was dropped earlier, because the association does not have its stream,
+    ///   or because it was longer than the send buffer. The peer has received the others.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use oxirush_sctp::{Socket, SocketToAssociation};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
+    /// # let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
+    /// # socket.bind("127.0.0.1:0".parse().unwrap())?;
+    /// # let listener = socket.listen(5)?;
+    /// # let client = Socket::new_v4(SocketToAssociation::OneToOne)?;
+    /// # let client = client.connect(listener.local_addr()?).await?;
+    /// # let (server, _) = listener.accept().await?;
+    /// use oxirush_sctp::driver::{self, DriverConfig};
+    /// use oxirush_sctp::SendOptions;
+    /// use std::time::Duration;
+    ///
+    /// let (writer, mut reader) = driver::spawn(client, DriverConfig::default())?;
+    /// writer.send(b"bye".to_vec(), SendOptions::new()).await?;
+    /// writer.close(Duration::from_secs(5)).await?;
+    ///
+    /// // The peer has the message, and both sides are at the end
+    /// assert!(server.recv().await?.is_some());
+    /// assert!(server.recv().await?.is_none());
+    /// assert!(reader.recv().await.is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn close(mut self, deadline: Duration) -> std::io::Result<()> {
+        let kind = std::io::ErrorKind::BrokenPipe;
+        self.shared.close((kind, "the writer was closed".into()));
+        // At most 136 years, which `Instant` can hold
+        let deadline = deadline.min(Duration::from_secs(u32::MAX.into()));
+        let deadline = tokio::time::Instant::now() + deadline;
+        self.shared.deadline.send_modify(|earliest| {
+            *earliest = Some(earliest.map_or(deadline, |other| other.min(deadline)));
+        });
+        match self.ended.wait_for(Option::is_some).await {
+            Ok(ended) => ended.clone().unwrap_or(Ok(())),
+            // The runtime of the task was shut down
+            Err(_) => Err((kind, "the task of the writer is gone".into())),
+        }
+        .map_err(error_of)
     }
 }
 
@@ -447,6 +595,24 @@ impl Writer<OneToManyEndpoint> {
     ) -> Result<(), SendError> {
         self.try_queue(assoc_id, payload, options)
     }
+
+    /// Shuts one association down. The messages that you queued for it before are delivered first.
+    ///
+    /// This does not wait. To learn when the association has ended, subscribe the endpoint to
+    /// [`Event::Association`][crate::Event::Association] before [`spawn`], and read with the [`Reader`].
+    ///
+    /// Later messages for the association are dropped. If the endpoint does not have the association,
+    /// nothing happens.
+    pub fn shutdown(&self, assoc_id: AssociationId) {
+        // The writer of an endpoint is never closed
+        let _ = self.shared.queue(Queued {
+            assoc_id,
+            payload: Vec::new(),
+            options: SendOptions::new(),
+            since: Instant::now(),
+            permits: 0,
+        });
+    }
 }
 
 impl<S> Writer<S> {
@@ -476,13 +642,10 @@ impl<S> Writer<S> {
             let _ = tokio::time::timeout(self.shared.config.interval, relieved).await;
         }
         let permits = self.permits(payload.len());
-        let permit = self
-            .shared
-            .room
-            .acquire_many(permits)
-            .await
-            .map_err(|_| self.closed_error())?;
-        permit.forget();
+        // The room is closed after the reason is set, which `enqueue` returns
+        if let Ok(permit) = self.shared.room.acquire_many(permits).await {
+            permit.forget();
+        }
         self.enqueue(assoc_id, payload, options, permits)
     }
 
@@ -503,7 +666,8 @@ impl<S> Writer<S> {
         match self.shared.room.try_acquire_many(permits) {
             Ok(permit) => permit.forget(),
             Err(tokio::sync::TryAcquireError::NoPermits) => return Err(SendError::Full),
-            Err(tokio::sync::TryAcquireError::Closed) => return Err(self.closed_error()),
+            // As for `send`
+            Err(tokio::sync::TryAcquireError::Closed) => {}
         }
         self.enqueue(assoc_id, payload, options, permits)
     }
@@ -536,7 +700,7 @@ impl<S> Writer<S> {
     /// ```
     pub fn overload(&self) -> Overload {
         let shared = &self.shared;
-        let window = *shared.window.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = *lock(&shared.window);
         Overload {
             overloaded: self.in_overload(),
             min: window.min,
@@ -583,49 +747,21 @@ impl<S> Writer<S> {
         options: SendOptions,
         permits: u32,
     ) -> Result<(), SendError> {
-        let shared = &self.shared;
-        {
-            let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            // The task takes the queue for the last time after it has said that it stops
-            self.check_closed()?;
-            shared.octets.fetch_add(permits as usize, Ordering::Relaxed);
-            shared.length.fetch_add(1, Ordering::Release);
-            queue.push_back(Queued {
-                assoc_id,
-                payload,
-                options,
-                since: Instant::now(),
-                permits: permits as usize,
-            });
-        }
-        shared.queued.notify_one();
-        Ok(())
+        let queued = self.shared.queue(Queued {
+            assoc_id,
+            payload,
+            options,
+            since: Instant::now(),
+            permits: permits as usize,
+        });
+        queued.map_err(|reason| SendError::Closed(error_of(reason)))
     }
 
     fn check_closed(&self) -> Result<(), SendError> {
-        if self
-            .shared
-            .closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-        {
-            return Err(self.closed_error());
+        match &*lock(&self.shared.closed) {
+            Some(reason) => Err(SendError::Closed(error_of(reason.clone()))),
+            None => Ok(()),
         }
-        Ok(())
-    }
-
-    fn closed_error(&self) -> SendError {
-        let closed = self
-            .shared
-            .closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (kind, text) = closed.clone().unwrap_or((
-            std::io::ErrorKind::BrokenPipe,
-            "the writer has stopped".into(),
-        ));
-        SendError::Closed(std::io::Error::new(kind, text))
     }
 }
 
@@ -723,8 +859,10 @@ impl Reader {
 
 /// Starts the two tasks of a socket, on the current Tokio runtime.
 ///
-/// It also turns on [`set_nodelay`][crate::SocketOptions::set_nodelay]. The socket is closed when
-/// both tasks have ended: drop the reader and every writer.
+/// It also turns on [`set_nodelay`][crate::SocketOptions::set_nodelay].
+///
+/// Call [`Writer::close`] at the end. If you drop the reader and every writer instead, the socket is
+/// closed at once, and the peer may not receive the last messages.
 ///
 /// The runtime must have its time driver enabled.
 ///
@@ -766,12 +904,14 @@ pub fn spawn<S: Batched>(socket: S, config: DriverConfig) -> std::io::Result<(Wr
     assert!(config.batch > 0, "a batch of 0 messages");
     socket.options().set_nodelay(true)?;
     let socket = Arc::new(socket);
+    let (ended, receiver) = watch::channel(None);
     let shared = Arc::new(Shared::new(config));
     let (tx, rx) = mpsc::channel(config.reader_capacity.max(1));
-    tokio::spawn(read(socket.clone(), tx, config.batch));
-    tokio::spawn(write(socket, shared.clone()));
+    let reading = tokio::spawn(read(socket.clone(), tx, config.batch));
+    tokio::spawn(write(socket, shared.clone(), reading, ended));
     let writer = Writer {
         shared,
+        ended: receiver,
         socket: PhantomData,
     };
     Ok((writer, Reader { received: rx }))
@@ -891,13 +1031,15 @@ impl Pending {
         queue.push_back(message);
     }
 
-    // Back at the front of its association's queue, as the next of that association.
-    fn push_front(&mut self, key: Key, message: Queued) {
-        let queue = self.queues.entry(key).or_default();
-        if queue.is_empty() {
-            self.turns.push_front(key);
+    // Back at the front of the queues of their associations, as the next of each.
+    fn push_front(&mut self, messages: Vec<(Key, Queued)>) {
+        for (key, message) in messages.into_iter().rev() {
+            let queue = self.queues.entry(key).or_default();
+            if queue.is_empty() {
+                self.turns.push_front(key);
+            }
+            queue.push_front(message);
         }
-        queue.push_front(message);
     }
 
     // A batch: the associations in turns, a few messages of each a turn.
@@ -937,34 +1079,110 @@ impl Pending {
     }
 }
 
-async fn write<S: Batched>(socket: Arc<S>, shared: Arc<Shared>) {
-    let config = shared.config;
+// The writer's task, up to its end: the last writer has gone, the association has ended, or a
+// writer has closed.
+async fn write<S: Batched>(
+    socket: Arc<S>,
+    shared: Arc<Shared>,
+    reading: JoinHandle<()>,
+    ended: watch::Sender<Ended>,
+) {
     let mut pending = Pending::default();
+    let mut batch = Vec::with_capacity(shared.config.batch);
+    let result = {
+        let core = socket.options().core;
+        let mut sending = pin!(send_queued(&*socket, &shared, &mut pending, &mut batch));
+        // Without a reader, what the peer sends would fill the receive buffer. A peer that finds
+        // no room may stop reading, and the association does not end before it has sent all.
+        let mut discarding = pin!(async {
+            let mut deadline = shared.deadline.subscribe();
+            let _ = deadline.wait_for(Option::is_some).await;
+            let _ = reading.await;
+            loop {
+                match core.recv().await {
+                    Ok(Some(_)) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+                    _ => std::future::pending::<()>().await,
+                }
+            }
+        });
+        let mut late = pin!(shared.at_deadline());
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = sending.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            let _ = discarding.as_mut().poll(cx);
+            late.as_mut().poll(cx).map(|()| {
+                let text = "the association did not end before the deadline";
+                Err((std::io::ErrorKind::TimedOut, text.into()))
+            })
+        })
+        .await
+    };
+    if let Err(reason) = &result {
+        // What is left fails, and so do later sends
+        shared.close(reason.clone());
+        let mut lost: Vec<Queued> = batch.into_iter().map(|(_, message)| message).collect();
+        lost.extend(pending.drain());
+        lost.extend(lock(&shared.queue).drain(..));
+        shared.left(0, 0, &lost);
+        set_overload(&shared, false);
+        // The peer may still take what the socket holds: the association ends then
+        let _ = socket.options().core.shutdown(Shutdown::Write);
+    }
+    let _ = ended.send(Some(result));
+}
+
+// Sends what is queued, as it comes. A failure leaves what was not sent in `pending` and
+// `batch`.
+async fn send_queued<S: Batched>(
+    socket: &S,
+    shared: &Shared,
+    pending: &mut Pending,
+    batch: &mut Vec<(Key, Queued)>,
+) -> Result<(), Reason> {
+    let config = shared.config;
+    let core = socket.options().core;
     let mut interval = Interval::new(Instant::now(), config.ceiling);
-    let mut batch: Vec<(Key, Queued)> = Vec::with_capacity(config.batch);
+    // The first message that was dropped alone
+    let mut dropped = None;
     loop {
         // What is queued now: a batch never waits to fill.
-        let taken =
-            std::mem::take(&mut *shared.queue.lock().unwrap_or_else(PoisonError::into_inner));
-        for message in taken {
+        for message in std::mem::take(&mut *lock(&shared.queue)) {
             pending.push_back(message.assoc_id, message);
         }
         if pending.turns.is_empty() {
-            close_interval(&shared, &mut interval, Instant::now(), true);
+            close_interval(shared, &mut interval, Instant::now(), true);
             let queued = shared.queued.notified();
-            if shared.length.load(Ordering::Acquire) == 0 {
+            let closed = lock(&shared.closed).is_some();
+            if lock(&shared.queue).is_empty() {
+                if closed {
+                    // It fails for an association that has ended: the wait says how
+                    let _ = core.shutdown(Shutdown::Write);
+                    let gone = core.wait_until_gone().await;
+                    gone.map_err(|error| (error.kind(), error.to_string()))?;
+                    return dropped.map_or(Ok(()), Err);
+                }
                 if shared.writers.load(Ordering::Acquire) == 0 {
-                    return;
+                    return Ok(());
                 }
                 queued.await;
             }
             continue;
         }
-        batch.clear();
-        pending.batch(&config, &mut batch);
+        pending.batch(&config, batch);
+        if batch[0].1.is_shutdown() {
+            // It fails for an association that has ended
+            let _ = core.send_control(crate::consts::SCTP_EOF, batch[0].0, &[]);
+            let rest = batch.split_off(1);
+            batch.clear();
+            pending.push_front(rest);
+            continue;
+        }
         let sent = loop {
             let messages: Vec<(AssociationId, &[u8], SendOptions)> = batch
                 .iter()
+                .take_while(|(_, message)| !message.is_shutdown())
                 .map(|(_, message)| {
                     (
                         message.assoc_id,
@@ -973,8 +1191,7 @@ async fn write<S: Batched>(socket: Arc<S>, shared: Arc<Shared>) {
                     )
                 })
                 .collect();
-            let core = socket.options().core;
-            let send = std::future::poll_fn(|cx| core.poll_send_many(cx, &messages));
+            let send = poll_fn(|cx| core.poll_send_many(cx, &messages));
             let left = config
                 .interval
                 .saturating_sub(interval.start.elapsed())
@@ -988,7 +1205,7 @@ async fn write<S: Batched>(socket: Arc<S>, shared: Arc<Shared>) {
                     if let Some(oldest) = batch.iter().map(|(_, message)| message.since).min() {
                         interval.record(now.saturating_duration_since(oldest));
                     }
-                    close_interval(&shared, &mut interval, now, false);
+                    close_interval(shared, &mut interval, now, false);
                 }
             }
         };
@@ -1010,12 +1227,11 @@ async fn write<S: Batched>(socket: Arc<S>, shared: Arc<Shared>) {
                 // This message alone: a stream that the association does not have, or a
                 // message longer than the send buffer.
                 lost.push(rest.remove(0).1);
+                dropped.get_or_insert((error.kind(), format!("dropped a message: {error}")));
             } else if S::ONE_ASSOCIATION {
-                // The association is done: what is left fails, and so do later sends.
-                lost.extend(rest.drain(..).map(|(_, message)| message));
-                lost.extend(pending.drain());
-                *shared.closed.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some((error.kind(), error.to_string()));
+                // The association is done
+                *batch = rest;
+                return Err((error.kind(), error.to_string()));
             } else {
                 // The association of an endpoint that ended, or that it has not.
                 let (gone, kept): (Vec<_>, Vec<_>) = rest.drain(..).partition(|(of, _)| *of == key);
@@ -1024,31 +1240,15 @@ async fn write<S: Batched>(socket: Arc<S>, shared: Arc<Shared>) {
                 rest = kept;
             }
         }
-        for (key, message) in rest.into_iter().rev() {
-            pending.push_front(key, message);
-        }
+        pending.push_front(rest);
         shared.left(count, octets, &lost);
         if interval.start.elapsed() >= config.interval {
-            close_interval(&shared, &mut interval, Instant::now(), false);
+            close_interval(shared, &mut interval, Instant::now(), false);
         }
         // The other tasks of the thread, such as a reader of the same host, run between two
         // batches: one that falls behind by more than its receive buffer holds makes Linux
         // drop packets, which wait a retransmission timeout, a second or more.
         tokio::task::yield_now().await;
-        if shared
-            .closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-        {
-            // What was queued meanwhile fails too.
-            let mut late =
-                std::mem::take(&mut *shared.queue.lock().unwrap_or_else(PoisonError::into_inner));
-            shared.left(0, 0, late.make_contiguous());
-            shared.room.close();
-            set_overload(&shared, false);
-            return;
-        }
     }
 }
 
@@ -1062,7 +1262,7 @@ fn close_interval(shared: &Shared, interval: &mut Interval, now: Instant, empty:
             p50: interval.percentile(50),
             p99: interval.percentile(99),
         };
-        *shared.window.lock().unwrap_or_else(PoisonError::into_inner) = window;
+        *lock(&shared.window) = window;
         let above_ceiling = if interval.late * 100 > interval.total {
             interval.above_ceiling + 1
         } else {
@@ -1095,6 +1295,7 @@ mod tests {
     fn writer(config: DriverConfig) -> Writer<ConnectedSocket> {
         Writer {
             shared: Arc::new(Shared::new(config)),
+            ended: watch::channel(None).1,
             socket: PhantomData,
         }
     }
@@ -1306,8 +1507,8 @@ mod tests {
         let mut pending = Pending::default();
         pending.push_back(1, queued(1));
         pending.push_back(2, queued(10));
-        pending.push_front(1, queued(0));
-        pending.push_front(3, queued(20));
+        pending.push_front(vec![(1, queued(0))]);
+        pending.push_front(vec![(3, queued(20))]);
         let mut batch = Vec::new();
         pending.batch(&config, &mut batch);
         let taken: Vec<(Key, u8)> = batch

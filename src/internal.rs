@@ -24,7 +24,7 @@ use ends::{End, Ends};
 use io::{Io, Wait};
 use receive::{DEFAULT_MAX_MESSAGE_SIZE, PartialMessage};
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -844,23 +844,23 @@ impl SocketCore {
         while !self.association_is_gone() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let error = sys::socket_error(self.as_fd()).unwrap_or(0);
-        if let Some(end) = End::of_error(error) {
-            self.set_end(end);
-        }
+        let mut receiving = lock(&self.receiving);
+        self.settle(|| self.read_to_the_end(&mut receiving));
         self.ends.association_error().map_or(Ok(()), Err)
     }
 
     // Records the end of the association when a call has found it gone and Linux has not told
     // it how. The caller holds `receiving`, so that no other call is about to record the end.
-    // `otherwise` is the end if Linux has told no call.
+    // `otherwise` is the end if Linux has told no call. An association that a peer had shut
+    // down may be aborted later: its error is read also then.
     fn settle(&self, otherwise: impl FnOnce() -> End) {
         let _sending = lock(&self.sending);
-        if self.ends.association_has_ended() {
-            return;
-        }
         let error = sys::socket_error(self.as_fd()).unwrap_or(0);
-        self.set_end(End::of_error(error).unwrap_or_else(otherwise));
+        if let Some(end) = End::of_error(error) {
+            self.set_end(end);
+        } else if !self.ends.association_has_ended() {
+            self.set_end(otherwise());
+        }
     }
 
     // How the association ended, as its last notification tells it, for a send that Linux did

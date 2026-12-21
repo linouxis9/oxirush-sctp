@@ -99,6 +99,7 @@ If messages come faster than the socket can send them, `send` fails with
 ```rust
 use oxirush_sctp::driver::{self, DriverConfig};
 use oxirush_sctp::{InitParams, NotificationOrData, SendOptions, Socket, SocketToAssociation};
+use std::time::Duration;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -148,9 +149,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(&message.payload[..], b"NG SETUP RESPONSE");
     }
 
-    // The counters of the writer
-    let overload = gnb_writer.overload();
-    assert_eq!((overload.sent, overload.refused, overload.overloaded), (1001, 0, false));
+    // The end, once the AMF has received everything
+    gnb_writer.close(Duration::from_secs(5)).await?;
+    assert!(amf_reader.recv().await.is_none());
     Ok(())
 }
 ```

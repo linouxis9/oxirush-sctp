@@ -543,3 +543,372 @@ async fn the_messages_to_an_association_that_an_endpoint_lacks_fail_alone() {
         }
     }
 }
+
+/// `pair` with buffers that a few messages fill: what the driver queues waits there.
+async fn pair_with_small_buffers() -> (ConnectedSocket, ConnectedSocket) {
+    pair_with_buffers(Some(8192)).await
+}
+
+/// `None` leaves the buffers of Linux, which a few hundred messages fill.
+async fn pair_with_buffers(octets: Option<usize>) -> (ConnectedSocket, ConnectedSocket) {
+    let socket = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    if let Some(octets) = octets {
+        socket.options().set_recv_buffer_size(octets).unwrap();
+        client.options().set_send_buffer_size(octets).unwrap();
+    }
+    let listener = socket.listen(1).unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = client.connect(address).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    (client, server)
+}
+
+/// The numbers of the messages of `socket` up to its end, `pause` after each.
+async fn numbers(socket: &ConnectedSocket, pause: Duration) -> std::io::Result<Vec<u32>> {
+    let mut received = Vec::new();
+    while let Some(one) = tokio::time::timeout(WAIT, socket.recv()).await.unwrap()? {
+        if let NotificationOrData::Data(message) = one {
+            received.push(number(&message.payload));
+        }
+        tokio::time::sleep(pause).await;
+    }
+    Ok(received)
+}
+
+fn error_kind<T>(result: std::io::Result<T>) -> Option<std::io::ErrorKind> {
+    result.err().map(|error| error.kind())
+}
+
+/// `close` with a full send buffer and a peer that reads slowly: the peer receives what is
+/// queued, in its order, then the end. The reader, in another task, receives what the peer
+/// had sent, then the end.
+#[tokio::test]
+async fn closing_the_writer_delivers_what_is_queued() {
+    let (client, server) = pair_with_small_buffers().await;
+    let (writer, mut reader) = driver::spawn(client, never_overloaded()).unwrap();
+    let options = SendOptions::new();
+    for index in 0..60 {
+        writer.send(numbered(index), options).await.unwrap();
+    }
+    server.send(b"answer", options).await.unwrap();
+    let counters = writer.clone();
+    let closing = tokio::spawn(writer.close(WAIT));
+    let reading = tokio::spawn(async move {
+        assert_eq!(next_payload(&mut reader).await, b"answer");
+        reader.recv().await.is_none()
+    });
+    let received = numbers(&server, Duration::from_millis(1)).await.unwrap();
+    assert_eq!(received, (0..60).collect::<Vec<_>>());
+    closing.await.unwrap().unwrap();
+    let ended = tokio::time::timeout(WAIT, reading).await.unwrap();
+    assert!(ended.unwrap(), "the reader goes on after the end");
+    let overload = counters.overload();
+    assert_eq!((overload.sent, overload.failed), (60, 0));
+    // The writer stays closed for its clones, and a second `close` has the same result
+    let error = counters.send(numbered(60), options).await.unwrap_err();
+    assert_eq!(
+        error_kind::<()>(Err(error.into())),
+        Some(std::io::ErrorKind::BrokenPipe)
+    );
+    counters.close(WAIT).await.unwrap();
+}
+
+/// The reader was dropped before the peer sent anything. The unread message does not make an
+/// abort of the end.
+#[tokio::test]
+async fn closing_the_writer_without_a_reader_delivers_what_is_queued() {
+    let (client, server) = pair_with_small_buffers().await;
+    let (writer, reader) = driver::spawn(client, never_overloaded()).unwrap();
+    drop(reader);
+    let options = SendOptions::new();
+    server.send(b"unread", options).await.unwrap();
+    for index in 0..60 {
+        writer.send(numbered(index), options).await.unwrap();
+    }
+    let closing = tokio::spawn(writer.close(WAIT));
+    let received = numbers(&server, Duration::ZERO).await.unwrap();
+    assert_eq!(received, (0..60).collect::<Vec<_>>());
+    closing.await.unwrap().unwrap();
+}
+
+/// The peer answers each message before it reads the next one, and nobody reads the answers:
+/// it stops reading when they fill the buffers. `close` takes them away.
+#[tokio::test]
+async fn closing_the_writer_without_a_reader_takes_what_the_peer_sends() {
+    let (server, client) = pair_with_buffers(None).await;
+    let (writer, reader) = driver::spawn(client, never_overloaded()).unwrap();
+    drop(reader);
+    let options = SendOptions::new();
+    let payload = vec![0x5a; 1000];
+    for _ in 0..3000 {
+        writer.send(payload.clone(), options).await.unwrap();
+    }
+    let peer = tokio::spawn(async move {
+        let mut received = 0;
+        while let Ok(Some(_)) = server.recv().await {
+            received += 1;
+            // It fails once the writer has shut down
+            let _ = server.send(&payload, options).await;
+        }
+        received
+    });
+    writer.close(WAIT).await.unwrap();
+    assert_eq!(peer.await.unwrap(), 3000);
+}
+
+/// `close` does not wait for a reader that has more than it can hold: the messages of the
+/// peer are there afterwards.
+#[tokio::test]
+async fn closing_the_writer_does_not_wait_for_the_reader() {
+    let (client, server) = pair().await;
+    let mut config = never_overloaded();
+    config.reader_capacity = 1;
+    let (writer, mut reader) = driver::spawn(client, config).unwrap();
+    for index in 0..20 {
+        let sent = server.send(&numbered(index), SendOptions::new()).await;
+        sent.unwrap();
+    }
+    while server.status().unwrap().unacked_data > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    writer.close(WAIT).await.unwrap();
+    for index in 0..20 {
+        assert_eq!(number(&next_payload(&mut reader).await), index);
+    }
+    assert!(reader.recv().await.is_none());
+}
+
+/// The peer aborts while the writer closes: `close` returns that, and the queued messages
+/// count as failed.
+#[tokio::test]
+async fn an_abort_while_the_writer_closes_is_its_error() {
+    let (client, server) = pair_with_small_buffers().await;
+    let (writer, _reader) = driver::spawn(client, never_overloaded()).unwrap();
+    for index in 0..60 {
+        writer
+            .send(numbered(index), SendOptions::new())
+            .await
+            .unwrap();
+    }
+    let counters = writer.clone();
+    let closing = tokio::spawn(writer.close(WAIT));
+    for _ in 0..3 {
+        server.recv().await.unwrap().unwrap();
+    }
+    server.options().set_linger(Some(Duration::ZERO)).unwrap();
+    drop(server);
+    let closed = error_kind(closing.await.unwrap());
+    assert_eq!(closed, Some(std::io::ErrorKind::ConnectionReset));
+    let overload = counters.overload();
+    assert_eq!((overload.sent + overload.failed, overload.queued), (60, 0));
+    assert!(overload.failed > 0, "{overload:?}");
+    let closed = error_kind(counters.close(WAIT).await);
+    assert_eq!(closed, Some(std::io::ErrorKind::ConnectionReset));
+}
+
+/// A clone goes on sending while another writer closes: the peer receives each message that
+/// `send` accepted, and `send` fails after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_writer_ends_its_clones() {
+    // The clone waits for room in the queue, or puts more there than the socket holds
+    for room in [2_000, 20_000] {
+        let (client, server) = pair_with_small_buffers().await;
+        let mut config = never_overloaded();
+        config.max_queued = room;
+        let (writer, _reader) = driver::spawn(client, config).unwrap();
+        let clone = writer.clone();
+        let sending = tokio::spawn(async move {
+            let mut accepted = 0;
+            loop {
+                match clone.send(numbered(accepted), SendOptions::new()).await {
+                    Ok(()) => accepted += 1,
+                    Err(SendError::Closed(error)) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+                        return accepted;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let receiving = tokio::spawn(async move { numbers(&server, Duration::ZERO).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        writer.close(WAIT).await.unwrap();
+        let accepted = sending.await.unwrap();
+        assert!(accepted > 0);
+        let received = receiving.await.unwrap().unwrap();
+        assert_eq!(received, (0..accepted).collect::<Vec<_>>(), "room {room}");
+    }
+}
+
+/// The peer reads nothing: `close` returns at its deadline, and what is left has failed.
+#[tokio::test]
+async fn closing_the_writer_ends_at_its_deadline() {
+    let (client, server) = pair_with_small_buffers().await;
+    let (writer, mut reader) = driver::spawn(client, never_overloaded()).unwrap();
+    for index in 0..60 {
+        writer
+            .send(numbered(index), SendOptions::new())
+            .await
+            .unwrap();
+    }
+    let counters = writer.clone();
+    let closed = error_kind(writer.close(Duration::from_millis(50)).await);
+    assert_eq!(closed, Some(std::io::ErrorKind::TimedOut));
+    let overload = counters.overload();
+    assert_eq!((overload.sent + overload.failed, overload.queued), (60, 0));
+    assert!(overload.failed > 0, "{overload:?}");
+    // The association ends once the peer reads: the reader does not wait for ever
+    let received = numbers(&server, Duration::ZERO).await.unwrap();
+    assert_eq!(received.len() as u64, overload.sent);
+    let end = tokio::time::timeout(WAIT, reader.recv()).await.unwrap();
+    assert!(end.is_none());
+}
+
+/// Two clones close: the earliest deadline counts, and its result is that of both.
+#[tokio::test]
+async fn the_earliest_deadline_of_two_writers_counts() {
+    let (client, _server) = pair_with_small_buffers().await;
+    let (writer, _reader) = driver::spawn(client, never_overloaded()).unwrap();
+    for index in 0..60 {
+        let sent = writer.send(numbered(index), SendOptions::new()).await;
+        sent.unwrap();
+    }
+    let first = tokio::spawn(writer.clone().close(Duration::MAX));
+    tokio::task::yield_now().await;
+    let second = tokio::spawn(writer.clone().close(Duration::from_millis(50)));
+    tokio::task::yield_now().await;
+    let third = tokio::spawn(writer.close(Duration::MAX));
+    for closing in [first, second, third] {
+        let closed = tokio::time::timeout(WAIT, closing).await.unwrap();
+        let closed = error_kind(closed.unwrap());
+        assert_eq!(closed, Some(std::io::ErrorKind::TimedOut));
+    }
+}
+
+/// A future of `close` that is dropped: the writer closes all the same, by its deadline.
+#[tokio::test]
+async fn a_dropped_close_goes_on() {
+    let (client, _server) = pair_with_small_buffers().await;
+    let (writer, _reader) = driver::spawn(client, never_overloaded()).unwrap();
+    for index in 0..60 {
+        let sent = writer.send(numbered(index), SendOptions::new()).await;
+        sent.unwrap();
+    }
+    let counters = writer.clone();
+    let closing = tokio::time::timeout(Duration::ZERO, writer.close(Duration::from_millis(50)));
+    assert!(closing.await.is_err());
+    let ended = async {
+        while counters.overload().queued > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, ended).await.unwrap();
+    assert!(counters.overload().failed > 0);
+
+    let (client, server) = pair().await;
+    let (writer, _reader) = driver::spawn(client, never_overloaded()).unwrap();
+    writer.send(numbered(0), SendOptions::new()).await.unwrap();
+    {
+        let mut closing = std::pin::pin!(writer.close(WAIT));
+        std::future::poll_fn(|cx| {
+            assert!(closing.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    assert_eq!(numbers(&server, Duration::ZERO).await.unwrap(), [0]);
+}
+
+/// `close` tells of a message that the writer dropped before, and delivers the others.
+#[tokio::test]
+async fn closing_the_writer_tells_of_a_dropped_message() {
+    let (client, server) = pair().await;
+    let (writer, _reader) = driver::spawn(client, never_overloaded()).unwrap();
+    for (index, stream) in [(0, 0), (1, 60_000), (2, 1)] {
+        let options = SendOptions::new().stream(stream);
+        writer.send(numbered(index), options).await.unwrap();
+    }
+    let error = writer.close(WAIT).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.to_string(),
+        "dropped a message: invalid stream: expected 0 to 9, found 60000"
+    );
+    assert_eq!(numbers(&server, Duration::ZERO).await.unwrap(), [0, 2]);
+}
+
+/// The association had ended before `close`: it tells how. A peer that shut down has received
+/// everything.
+#[tokio::test]
+async fn closing_the_writer_after_the_end_says_how_it_ended() {
+    for aborted in [false, true] {
+        let (client, server) = pair().await;
+        let (writer, mut reader) = driver::spawn(client, never_overloaded()).unwrap();
+        writer.send(numbered(0), SendOptions::new()).await.unwrap();
+        server.recv().await.unwrap().unwrap();
+        if aborted {
+            server.options().set_linger(Some(Duration::ZERO)).unwrap();
+        }
+        drop(server);
+        while reader.recv().await.is_some() {}
+        let closed = error_kind(writer.close(WAIT).await);
+        let end = aborted.then_some(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(closed, end);
+    }
+}
+
+/// `shutdown` of an endpoint's writer: the peer receives what was queued for it before, then
+/// the end. The other association goes on.
+#[tokio::test]
+async fn shutting_an_association_down_delivers_what_was_queued_for_it() {
+    let (endpoint, first, first_id) = endpoint_and_peer().await;
+    let second = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    let second = second
+        .connect(endpoint.local_addr().unwrap())
+        .await
+        .unwrap();
+    second.send(b"hello", SendOptions::new()).await.unwrap();
+    let NotificationOrData::Data(hello) = endpoint.recv().await.unwrap() else {
+        panic!("not the message of the peer")
+    };
+    let second_id = hello.assoc_id;
+    let events = [oxirush_sctp::Event::Association];
+    endpoint.options().subscribe_events(&events).unwrap();
+    let (writer, mut reader) = driver::spawn(endpoint, never_overloaded()).unwrap();
+    let options = SendOptions::new();
+    for index in 0..40 {
+        writer.try_send(first_id, numbered(index), options).unwrap();
+        writer
+            .try_send(second_id, numbered(index), options)
+            .unwrap();
+    }
+    writer.shutdown(first_id);
+    // An association that the endpoint does not have
+    writer.shutdown(second_id + 100);
+    // After the shutdown: it fails
+    writer.try_send(first_id, numbered(40), options).unwrap();
+    writer.try_send(second_id, numbered(40), options).unwrap();
+    let received = numbers(&first, Duration::ZERO).await.unwrap();
+    assert_eq!(received, (0..40).collect::<Vec<_>>());
+    let ended = loop {
+        let received = tokio::time::timeout(WAIT, reader.recv()).await.unwrap();
+        if let Some(Ok(NotificationOrData::Notification(notification))) = received {
+            break notification;
+        }
+    };
+    let oxirush_sctp::Notification::AssociationChange(change) = ended else {
+        panic!("{ended:?}")
+    };
+    let complete = oxirush_sctp::AssocChangeState::ShutdownComplete;
+    assert_eq!((change.assoc_id, change.state), (first_id, complete));
+    let overload = settled(&writer, 81, 1).await;
+    assert_eq!((overload.queued, overload.queued_octets), (0, 0));
+    // The last writer goes after it asked for the shutdown
+    writer.shutdown(second_id);
+    drop(writer);
+    let received = numbers(&second, Duration::ZERO).await.unwrap();
+    assert_eq!(received, (0..41).collect::<Vec<_>>());
+}
