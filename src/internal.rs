@@ -841,10 +841,8 @@ impl SocketCore {
     // `recv` has returned: the peer may lack messages that this side sent.
     pub(crate) async fn wait_until_gone(&self) -> std::io::Result<()> {
         // Linux tells a socket that both sides have shut down nothing more
-        let mut pause = std::time::Duration::from_millis(1);
         while !self.association_is_gone() {
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(std::time::Duration::from_millis(100));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let error = sys::socket_error(self.as_fd()).unwrap_or(0);
         if let Some(end) = End::of_error(error) {
@@ -881,11 +879,12 @@ impl SocketCore {
                         return end;
                     }
                 }
-                Err(error) if error.kind() != std::io::ErrorKind::InvalidData => {
-                    return End::ShutDown;
+                Ok(Some(NotificationOrData::Data(_))) => self.leave_pending(receiving, received),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    self.leave_pending(receiving, received);
                 }
-                Ok(None) => return End::ShutDown,
-                _ => self.leave_pending(receiving, received),
+                // The kernel holds nothing more, and no notification told the end
+                Ok(None) | Err(_) => return End::ShutDown,
             }
         }
     }
@@ -1117,6 +1116,25 @@ mod tests {
         let peer = peer.connect(address).await.unwrap();
         peer.send(message, crate::SendOptions::new()).await.unwrap();
         peer
+    }
+
+    /// A send that reads up to the end stops where the kernel holds nothing more, and leaves the
+    /// messages for `recv`.
+    #[test]
+    fn reading_to_the_end_leaves_the_messages() {
+        crate::bounded(|| async {
+            let (listener, address) = listening(SocketToAssociation::OneToOne);
+            let _peer = peer_that_sent(address, b"one").await;
+            let (core, _) = listener.accept().await.unwrap();
+            core.io.fd.readable().await.unwrap().retain_ready();
+            let end = core.read_to_the_end(&mut lock(&core.receiving));
+            assert_eq!(end, End::ShutDown);
+            let received = core.recv().await.unwrap().unwrap();
+            let NotificationOrData::Data(message) = received else {
+                panic!("{received:?}");
+            };
+            assert_eq!(message.payload, b"one");
+        });
     }
 
     /// What an earlier call has read is returned at once, although the kernel holds nothing. Another

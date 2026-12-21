@@ -702,10 +702,10 @@ async fn an_association_that_ended_before_connect_returned_has_its_messages() {
 }
 
 /// A descriptor whose association ended before the import, without a subscription to tell it:
-/// `recv` returns the end all the same, each time.
+/// `recv` and `send` return the end all the same, each time.
 #[tokio::test]
 async fn an_imported_socket_whose_association_has_ended_says_so() {
-    for aborted in [false, true] {
+    for (aborted, send_first) in [(false, false), (false, true), (true, false), (true, true)] {
         let (client, peer) = pair().await;
         // As a socket that the crate did not make: the kernel has the subscription of the
         // association while it has one, and that of the socket after it
@@ -740,11 +740,16 @@ async fn an_imported_socket_whose_association_has_ended_says_so() {
         drop(client);
         let imported = ConnectedSocket::try_from(descriptor).unwrap();
         let end = aborted.then_some(libc::ECONNRESET);
+        let end_of_send = Some(end.unwrap_or(libc::EPIPE));
+        if send_first {
+            let error = send(&imported).await.unwrap_err();
+            assert_eq!(error.raw_os_error(), end_of_send);
+        }
         for kind in 0..3 {
             assert_eq!(recv_all(kind, &imported).await, (Vec::new(), end));
         }
         let error = send(&imported).await.unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(end.unwrap_or(libc::EPIPE)));
+        assert_eq!(error.raw_os_error(), end_of_send);
     }
 }
 
