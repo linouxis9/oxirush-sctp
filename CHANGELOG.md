@@ -10,6 +10,8 @@
   the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
 - `recv_many` and the `Reader` of a driver return the messages that came before an abort. They
   returned the error first, and a loop that ended there lost the messages.
+- `shutdown` and `close` work on a socket that `peeloff` returned. The peer learned nothing of a
+  `shutdown`, and `close` always failed with `TimedOut`.
 - `send` returns the end of an association that ended before it was accepted. It waited for ever.
 - A `send` on an endpoint that waits for room returns `BrokenPipe` when its association ends. It
   could wait for ever.

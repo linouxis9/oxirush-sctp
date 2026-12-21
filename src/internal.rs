@@ -682,11 +682,7 @@ impl SocketCore {
         messages: &[impl Outgoing],
     ) -> std::io::Result<usize> {
         let _sending = lock(&self.sending);
-        FLAGS
-            .with_borrow_mut(|flags| Self::send_flagged(fd, messages, flags))
-            .inspect_err(|error| {
-                self.note_error(error);
-            })
+        self.noted(FLAGS.with_borrow_mut(|flags| Self::send_flagged(fd, messages, flags)))
     }
 
     // `send_batch_once`, with a vector of the thread for the flags.
@@ -820,6 +816,14 @@ impl SocketCore {
         false
     }
 
+    // `result` of a send that still holds `sending`, once its error is noted.
+    fn noted<R>(&self, result: std::io::Result<R>) -> std::io::Result<R> {
+        if let Err(error) = &result {
+            self.note_error(error);
+        }
+        result
+    }
+
     // Whether a one-to-one socket has no association any more.
     fn association_is_gone(&self) -> bool {
         self.style == SocketToAssociation::OneToOne
@@ -882,6 +886,11 @@ impl SocketCore {
         // does not read
         self.ends.shut_down(how);
         self.io.wake_senders();
+        if how != std::net::Shutdown::Read {
+            // Linux sends the peer nothing for `shutdown` of a socket that `peeloff` gave,
+            // and refuses this flag on every other socket of one association
+            let _ = self.send_control(crate::consts::SCTP_EOF, 0, &[]);
+        }
         sys::shutdown_internal(self.as_fd(), how)
     }
 
@@ -894,7 +903,10 @@ impl SocketCore {
         reason: &[u8],
     ) -> std::io::Result<()> {
         let info = SndInfoWire::control(flag, assoc_id);
-        sys::sctp_sendmsg_once(self.as_fd(), None, reason, info)?;
+        {
+            let _sending = lock(&self.sending);
+            self.noted(sys::sctp_sendmsg_once(self.as_fd(), None, reason, info))?;
+        }
         // The sends to the association that wait fail now
         self.io.wake_senders();
         Ok(())
@@ -961,9 +973,7 @@ impl SocketCore {
         let info = SndInfoWire::new(options, assoc_id);
         let sent = {
             let _sending = lock(&self.sending);
-            sys::sctp_sendmsg_once(self.as_fd(), to, payload, info).inspect_err(|error| {
-                self.note_error(error);
-            })
+            self.noted(sys::sctp_sendmsg_once(self.as_fd(), to, payload, info))
         };
         sent.map_err(|error| self.send_error(error, assoc_id, payload.len(), options))
     }

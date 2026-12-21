@@ -840,6 +840,33 @@ async fn close_completes_when_the_peer_reads_nothing() {
     drop(peer);
 }
 
+/// A socket peeled off from an endpoint shuts down and closes as any other.
+#[tokio::test]
+async fn a_peeled_off_socket_shuts_down_and_closes() {
+    for close in [false, true] {
+        let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = socket.into_endpoint(1).unwrap();
+        let peer = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        let peer = peer.connect(endpoint.local_addr().unwrap()).await.unwrap();
+        peer.send(b"hello", SendOptions::new()).await.unwrap();
+        let NotificationOrData::Data(hello) = endpoint.recv().await.unwrap() else {
+            panic!("not the message of the peer")
+        };
+        let peeled = endpoint.peeloff(hello.assoc_id).unwrap();
+        peeled.send(b"bye", SendOptions::new()).await.unwrap();
+        if close {
+            assert_eq!(peeled.close(WAIT).await.unwrap(), []);
+        } else {
+            peeled.shutdown(Shutdown::Write).unwrap();
+            assert!(is_end(&recv(&peeled).await));
+            let error = send(&peeled).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        assert_eq!(recv_all(0, &peer).await, (vec![b"bye".to_vec()], None));
+    }
+}
+
 /// `close` of an association that the peer aborted is the error of the abort, which `recv`
 /// gives; `abort` of a socket peeled off an endpoint, whose association the peer aborted, is
 /// the broken pipe of the kernel.
