@@ -1,6 +1,7 @@
 //! Several tasks that send or receive on one socket at the same time: each of them ends.
 use oxirush_sctp::{ConnectedSocket, NotificationOrData, SendOptions, Socket, SocketToAssociation};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 async fn pair() -> (ConnectedSocket, ConnectedSocket) {
@@ -79,4 +80,40 @@ async fn every_waiting_receiver_of_batches_ends() {
         received += ended.expect("a receiver still waits").unwrap();
     }
     assert_eq!(received, 4);
+}
+
+/// A task that finds each message ready, or room for each, lets the other tasks of its thread
+/// run all the same.
+#[tokio::test]
+async fn a_loop_of_receives_or_of_sends_lets_other_tasks_run() {
+    const MESSAGES: usize = 400;
+    let (client, server) = pair().await;
+    client.options().set_send_buffer_size(1 << 20).unwrap();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let other = tokio::spawn({
+        let turns = turns.clone();
+        async move {
+            loop {
+                turns.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    tokio::task::yield_now().await;
+    let before = turns.load(Ordering::Relaxed);
+    for _ in 0..MESSAGES {
+        client.send(b"one", SendOptions::new()).await.unwrap();
+    }
+    let sent = turns.load(Ordering::Relaxed);
+    assert!(sent > before, "no other task ran during the sends");
+    while client.status().unwrap().unacked_data != 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let before = turns.load(Ordering::Relaxed);
+    for _ in 0..MESSAGES {
+        assert!(server.recv().await.unwrap().is_some());
+    }
+    let received = turns.load(Ordering::Relaxed);
+    assert!(received > before, "no other task ran during the receives");
+    other.abort();
 }

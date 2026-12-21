@@ -9,6 +9,7 @@
 - After an abort, or after the loss of the peer, every task gets the error. When several tasks used
   the socket, some of them could get `None` or `BrokenPipe`, as after a shutdown.
 - `send` returns the end of an association that ended before it was accepted. It waited for ever.
+- A loop of `send`, `recv`, `recv_many` or `accept` lets the other tasks of its thread run.
 - Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of
   them could wait forever.
 - `send` returns `BrokenPipe` while the association shuts down. It could return the error 108
@@ -16,6 +17,7 @@
 
 ### Changed
 
+- The crate needs Tokio 1.36.
 - The README and the documentation are shorter.
 - The texts of the errors have one form: what was expected, then what was found.
   Their kinds do not change.

@@ -256,18 +256,14 @@ impl SocketCore {
         }
     }
 
-    // The async calls wait with `ready`, not with their `poll_` twin in a `poll_fn`: the
+    // The async calls wait with `async_io`, not with their `poll_` twin in a `poll_fn`: the
     // readiness that a poll waits for keeps one waker, and of two tasks that wait at once one
     // would never wake.
     pub(crate) async fn accept(&self) -> std::io::Result<(Self, SocketAddr)> {
         self.require_style(SocketToAssociation::OneToOne, "accept")?;
-        loop {
-            let mut guard = self.io.fd.ready(Interest::READABLE).await?;
-            if let Ok(accepted) = guard.try_io(|inner| sys::accept_once(inner.as_fd())) {
-                let (fd, address) = accepted?;
-                return Ok((self.accepted(fd)?, address));
-            }
-        }
+        let accepted = |fd: &OwnedFd| sys::accept_once(fd.as_fd());
+        let (fd, address) = self.io.fd.async_io(Interest::READABLE, accepted).await?;
+        Ok((self.accepted(fd)?, address))
     }
 
     pub(crate) fn poll_accept(
