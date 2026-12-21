@@ -44,8 +44,8 @@ struct Receiving {
     // The message that the socket has in parts, if any: it has one at most.
     partial: Option<PartialMessage>,
     // What was read and not returned yet, which the next calls return first, one each: the
-    // errors of messages that a batch of reads discarded after others that it delivered, and
-    // what a send read to learn how the association had ended.
+    // end and the errors of discarded messages that a batch of reads found, and what a send
+    // read to learn how the association had ended.
     pending: std::collections::VecDeque<Received>,
 }
 
@@ -477,27 +477,24 @@ impl SocketCore {
                 break self.or_the_end(Err(error)).map(|_| 0);
             }
             let mut delivered = 0;
-            let mut end = None;
             for result in results.drain(..) {
                 let is_end = matches!(result, Ok(None));
                 match self.note_received(result) {
-                    None => {}
                     Some(Ok(Some(received))) => {
                         out.push(received);
                         delivered += 1;
                     }
-                    // Nothing comes after the end, which every later call returns
-                    Some(received) if is_end => {
-                        end = Some(received);
-                        break;
-                    }
-                    Some(error) => self.leave_pending(&mut receiving, error),
+                    // An error or the end, which a call of its own returns
+                    Some(received) => self.leave_pending(&mut receiving, received),
+                    None => {}
+                }
+                if is_end {
+                    // The kernel gives it again for the rest of the batch
+                    break;
                 }
             }
-            match end {
-                _ if delivered > 0 => break Ok(delivered),
-                Some(end) if receiving.pending.is_empty() => break end.map(|_| 0),
-                _ => {}
+            if delivered > 0 {
+                break Ok(delivered);
             }
         };
         // The vector stays for the next batch
@@ -1142,8 +1139,12 @@ mod tests {
             })
             .await;
             let mut out = Vec::new();
-            for call in 0..4 {
-                discarded();
+            // Two are left, and each call takes one
+            discarded();
+            for call in 0..5 {
+                if call < 4 {
+                    discarded();
+                }
                 let error = match call {
                     0 => core.recv().await.unwrap_err(),
                     1 => poll_fn(|cx| core.poll_recv(cx)).await.unwrap_err(),
