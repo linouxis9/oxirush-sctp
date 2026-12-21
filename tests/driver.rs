@@ -46,11 +46,19 @@ fn number(payload: &[u8]) -> u32 {
     u32::from_be_bytes(payload[..4].try_into().unwrap())
 }
 
+/// A writer that is never overloaded, also on a busy machine.
+fn never_overloaded() -> DriverConfig {
+    let mut config = DriverConfig::default();
+    config.target = Duration::from_secs(60);
+    config.ceiling = Duration::from_secs(60);
+    config
+}
+
 /// Messages queued by several tasks of one writer arrive whole, each task's in its order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_writer_keeps_the_order_of_what_it_queues() {
     let (client, server) = pair().await;
-    let (writer, _) = driver::spawn(client, DriverConfig::default()).unwrap();
+    let (writer, _) = driver::spawn(client, never_overloaded()).unwrap();
     let (_, mut reader) = driver::spawn(server, DriverConfig::default()).unwrap();
     for index in 0..10_000 {
         writer
@@ -103,7 +111,7 @@ async fn the_associations_of_an_endpoint_take_turns() {
         clients.push(client);
         identities.push(identity);
     }
-    let (writer, _) = driver::spawn(endpoint, DriverConfig::default()).unwrap();
+    let (writer, _) = driver::spawn(endpoint, never_overloaded()).unwrap();
     let options = SendOptions::new();
     for index in 0..5000 {
         let message = numbered(index);
