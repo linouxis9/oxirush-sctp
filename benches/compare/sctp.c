@@ -10,13 +10,14 @@
  * receives it with `recvmsg` and SCTP_RCVINFO on the other, on one thread. `stream` sends
  * the messages from one thread, in turns to each association, and receives them on another
  * with `epoll`; the sender keeps at most 4096 messages ahead. `stream-many` sends 64 to each
- * association in turn with one `sendmmsg`, all but the last with MSG_MORE, and receives with
- * `recvmmsg`, 64 at most. The `-library` loops send with `sctp_sendv` and receive with
+ * association in turn with `sendmmsg`, with MSG_MORE as far as the send buffer has room, and
+ * receives with `recvmmsg`, 64 at most. The `-library` loops send with `sctp_sendv` and receive with
  * `sctp_recvv` of lksctp-tools. It allocates nothing in its loops. It prints what compare.rs
  * prints, with 0 allocations. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/sock_diag.h>
 #include <netinet/in.h>
 #include <netinet/sctp.h>
 #include <pthread.h>
@@ -232,6 +233,18 @@ static void *receive_all(void *argument) {
     return NULL;
 }
 
+/* How many of `count` messages may go with MSG_MORE: those that the send buffer has room for with
+ * the one after them. Linux holds back what a send with MSG_MORE left, so a call that then waits
+ * for room waits for ever. */
+static int with_more(int client, int count, size_t octets) {
+    unsigned memory[SK_MEMINFO_VARS];
+    socklen_t length = sizeof memory;
+    if (getsockopt(client, SOL_SOCKET, SO_MEMINFO, memory, &length)) fail("SO_MEMINFO");
+    long room = (long)memory[SK_MEMINFO_SNDBUF] - memory[SK_MEMINFO_WMEM_QUEUED];
+    long fit = room / (long)(3 * octets + 2048) - 1;
+    return fit < 0 ? 0 : fit < count - 1 ? (int)fit : count - 1;
+}
+
 static void stream(size_t octets, long messages, int associations, int many) {
     int clients[MOST], servers[MOST];
     if (associations > MOST) fail("associations");
@@ -265,16 +278,16 @@ static void stream(size_t octets, long messages, int associations, int many) {
                 if (left[i] == 0) continue;
                 wait_window(sent);
                 int count = left[i] < BATCH ? left[i] : BATCH;
-                /* All but the last with MSG_MORE, which the last releases */
-                int done = 0;
-                if (count > 1) {
-                    done = sendmmsg(clients[i], headers, count - 1, MSG_NOSIGNAL | MSG_MORE);
+                int done = 0, more = with_more(clients[i], count, octets);
+                if (more > 0) {
+                    done = sendmmsg(clients[i], headers, more, MSG_NOSIGNAL | MSG_MORE);
                     if (done < 0) fail("sendmmsg");
                 }
-                int last = sendmmsg(clients[i], headers + done, 1, MSG_NOSIGNAL);
-                if (last < 0) fail("sendmmsg");
-                left[i] -= done + last;
-                sent += done + last;
+                /* The first of these releases what is held back */
+                int rest = sendmmsg(clients[i], headers + done, count - done, MSG_NOSIGNAL);
+                if (rest < 0) fail("sendmmsg");
+                left[i] -= done + rest;
+                sent += done + rest;
             }
         }
     }
