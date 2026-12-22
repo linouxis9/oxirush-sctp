@@ -194,6 +194,8 @@ async fn association_statistics_count_the_packets_exchanged() {
     );
     // A healthy loopback association retransmits nothing.
     assert_eq!(stats.rtx_chunks, 0, "{stats:?}");
+    // The timeout is 3 seconds at first, and shorter later
+    assert!((2900..3100).contains(&stats.max_rto), "{stats:?}");
 }
 
 /// An endpoint, and a peer that has an association with it, whose ID at the endpoint the

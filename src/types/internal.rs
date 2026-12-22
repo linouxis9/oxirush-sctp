@@ -252,7 +252,7 @@ impl TryFrom<PeerAddrInternal> for PeerAddress {
             address,
             state: crate::PathState::from_i32(val.state),
             cwnd: val.cwnd,
-            srtt: val.srtt,
+            srtt: crate::internal::sys::milliseconds(val.srtt.into()) as u32,
             rto: val.rto,
             mtu: val.mtu,
         })

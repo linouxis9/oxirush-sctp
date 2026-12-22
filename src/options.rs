@@ -365,7 +365,7 @@ impl SocketOptions<'_> {
         let wire = unsafe { sys::getsockopt(self.fd(), SOL_SCTP, SCTP_GET_ASSOC_STATS, wire)? };
         Ok(AssociationStats {
             assoc_id: wire.assoc_id,
-            max_rto: wire.max_rto,
+            max_rto: sys::milliseconds(wire.max_rto),
             rtx_chunks: wire.rtx_chunks,
             gap_count: wire.gap_count,
             out_of_sequence_tsns: wire.out_of_sequence_tsns,

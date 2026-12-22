@@ -147,6 +147,18 @@ pub(crate) fn sctp_get_status_internal(
     sctp_status.try_into()
 }
 
+/// The milliseconds of `ticks` of the kernel's clock, in which it gives the highest retransmission
+/// timeout and the round-trip time of a path. The coarse clock has a resolution of one tick.
+pub(crate) fn milliseconds(ticks: u64) -> u64 {
+    let mut tick = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // Safety: `tick` is valid for the write.
+    unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut tick) };
+    (ticks * tick.tv_nsec as u64 + 500_000) / 1_000_000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
