@@ -659,7 +659,8 @@ pub struct AssociationChange {
     pub state: AssocChangeState,
 
     /// The SCTP error cause if the association was lost, or 0. For example, 12 means that the
-    /// application of the peer aborted it.
+    /// application of the peer aborted it. After 0, an endpoint cannot tell a peer that no longer
+    /// answers from one that aborted without a cause.
     pub cause: u16,
 
     /// The number of streams that this side can send on.
