@@ -88,9 +88,9 @@ supported", load it with `sudo modprobe sctp`.
   arrive. Call `options().set_recv_buffer_size` on the receiver.
 - If you drop a socket before you have read everything, messages that you sent
   can be lost. Call `close` to close without loss.
-- A peer that disappears is noticed after 5 to 11 minutes. To notice it earlier,
-  call `set_init_params`, `set_association_params` and `set_rto_info` of
-  `options()`.
+- A peer that disappears is noticed after 3 to 10 minutes. To notice it earlier,
+  call `set_association_params`, `set_rto_info` and `set_peer_address_params`
+  (the heartbeat) of `options()`.
 
 ## An NGAP association
 
@@ -430,8 +430,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - No SCTP authentication, partial reliability or stream reconfiguration.
 - The associations of a `OneToManyEndpoint` share its buffers, so one slow
   peer can block the others. The kernel settings `net.sctp.rcvbuf_policy=1` and
-  `net.sctp.sndbuf_policy=1` give each association its own space. Set them
-  before creating the socket.
+  `net.sctp.sndbuf_policy=1` give each association its own space. They count
+  for the sockets that are created after that.
+- Long messages from several peers at the same time can fill the receive buffer
+  of an endpoint before one is whole. Make the buffer larger.
 - An endpoint that sends to many associations needs more CPU time for each
   message. `net.sctp.sndbuf_policy=1` avoids this too.
 

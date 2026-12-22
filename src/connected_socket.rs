@@ -266,6 +266,7 @@ impl ConnectedSocket {
     /// - `ConnectionReset`: the peer aborted the association.
     /// - `ConnectionAborted`: Linux aborted the association, because the peer broke the protocol.
     /// - `TimedOut`: the peer no longer answers.
+    /// - `OutOfMemory`: Linux has no memory for the message now. A later call can succeed.
     ///
     /// # Examples
     ///
@@ -360,7 +361,7 @@ impl ConnectedSocket {
     /// Closes the association without losing a message.
     ///
     /// It waits until every message has arrived at the host of the peer, for `timeout` at most. The peer
-    /// may not have read them yet.
+    /// may not have read them yet, and loses them without an error here if it closes its socket first.
     ///
     /// It returns the messages of the peer that you had not read. A message longer than
     /// [`max_message_size`][crate::SocketOptions::set_max_message_size] is left out.

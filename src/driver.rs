@@ -3,8 +3,8 @@
 //! [`spawn`] takes a socket and starts two tasks. One sends the messages that you queue with the
 //! [`Writer`]. The other receives messages, which you take from the [`Reader`].
 //!
-//! Use it when several tasks send many small messages. One system call sends up to 64 queued messages.
-//! The driver never waits for a batch to fill.
+//! Use it when several tasks send many small messages. The driver sends what is queued in batches of up
+//! to 64 messages, and never waits for a batch to fill.
 //!
 //! The messages of one association stay in order. With a [`OneToManyEndpoint`], the associations
 //! take turns, and one peer that does not read stops the messages to all of them. Give each association
@@ -159,7 +159,8 @@ pub struct DriverConfig {
     /// What [`Writer::send`] does while the queue is overloaded. The default is [`OnOverload::Refuse`].
     pub on_overload: OnOverload,
     /// The number of received messages that can wait in the [`Reader`]. The task stops reading the
-    /// socket when there are more. The default is 1024.
+    /// socket when there are more. The default is 1024. Each message can be as long as
+    /// [`max_message_size`][crate::SocketOptions::set_max_message_size], 4 MiB by default.
     pub reader_capacity: usize,
 }
 
@@ -503,7 +504,8 @@ impl Writer<ConnectedSocket> {
     /// Closes the association without losing a message.
     ///
     /// It sends what is queued, and waits until every message has arrived at the host of the peer, for
-    /// `timeout` at most. The peer may not have read them yet. After this call, `send` fails with
+    /// `timeout` at most. The peer may not have read them yet, and loses them without an error here if it
+    /// closes its socket first. After this call, `send` fails with
     /// [`SendError::Closed`] on every clone of the writer.
     ///
     /// The [`Reader`] returns the last messages of the peer, then `None`. Go on reading, or drop the

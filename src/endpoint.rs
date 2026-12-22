@@ -27,6 +27,9 @@ use std::task::{Context, Poll};
 /// Call [`recv`][Self::recv] in a loop even if you only send. What arrives stays in the receive buffer
 /// until you read it, and a full buffer blocks every association.
 ///
+/// Read everything before you drop the endpoint. One unread message is enough for Linux to abort every
+/// association, and messages that you sent can be lost.
+///
 /// # Examples
 ///
 /// ```
@@ -144,6 +147,7 @@ impl OneToManyEndpoint {
     /// - `InvalidInput`: the payload is empty, the association does not have the stream, or the message
     ///   is longer than the send buffer.
     /// - `BrokenPipe`: the endpoint does not have the association, or the association shuts down.
+    /// - `OutOfMemory`: Linux has no memory for the message now. A later call can succeed.
     pub async fn send(
         &self,
         assoc_id: AssociationId,
@@ -161,8 +165,9 @@ impl OneToManyEndpoint {
     ///
     /// # Errors
     ///
-    /// `InvalidInput`: the payload is empty, the association does not have the stream, the message is
-    /// longer than the send buffer, or the address is IPv6 and the socket is IPv4.
+    /// - `InvalidInput`: the payload is empty, the association does not have the stream, the message is
+    ///   longer than the send buffer, or the address is IPv6 and the socket is IPv4.
+    /// - `BrokenPipe`: the association with this address shuts down.
     pub async fn send_to(
         &self,
         address: SocketAddr,

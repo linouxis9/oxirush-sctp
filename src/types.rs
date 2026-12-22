@@ -553,8 +553,8 @@ pub struct PeerAddressChange {
     /// The new state of the path.
     pub state: PeerAddressState,
 
-    /// Why the kernel changed the state (`spc_error`). 0 is a reason too: the retransmission limit was
-    /// reached.
+    /// The number of the reason in the kernel (`spc_error`). Read [`state`][Self::state] to know what
+    /// changed.
     pub error: i32,
 
     /// The ID of the association.
@@ -617,7 +617,8 @@ pub struct RemoteError {
     /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// The content of the error cause, without its code and its length.
+    /// The content of the error cause, without its code and its length. It can end with up to 3 octets
+    /// of padding.
     pub data: Vec<u8>,
 }
 

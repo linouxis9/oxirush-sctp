@@ -173,7 +173,8 @@ impl SocketOptions<'_> {
     ///
     /// # Errors
     ///
-    /// `InvalidInput`: `min` is greater than `max`, or the endpoint does not have the association.
+    /// `InvalidInput`: `min` is greater than `max`, where a 0 counts as the current value, or the
+    /// endpoint does not have the association.
     pub fn set_rto_info(&self, info: RtoInfo) -> std::io::Result<()> {
         let wire = RtoInfoWire {
             assoc_id: info.assoc_id,

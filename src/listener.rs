@@ -69,7 +69,8 @@ impl Listener {
 
     /// Returns the options of the listener.
     ///
-    /// Associations that are accepted later inherit them.
+    /// Associations inherit them. Set them before [`Socket::listen`][crate::Socket::listen]: an
+    /// association that already waits for `accept` keeps the old values of most options.
     pub fn options(&self) -> SocketOptions<'_> {
         SocketOptions { core: &self.core }
     }

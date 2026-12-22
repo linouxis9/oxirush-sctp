@@ -76,11 +76,11 @@
 //!   [`set_max_message_size`][SocketOptions::set_max_message_size] changes the limit.
 //! - If you drop a socket before you have read everything, messages that you sent can be lost.
 //!   [`ConnectedSocket::close`] closes without loss.
-//! - A peer that disappears is noticed late. By default, `connect` fails after about 6 minutes, and an
-//!   association ends 5 to 11 minutes after the last answer. To notice it earlier, use
-//!   [`set_init_params`][SocketOptions::set_init_params],
-//!   [`set_association_params`][SocketOptions::set_association_params] and
-//!   [`set_rto_info`][SocketOptions::set_rto_info].
+//! - A peer that disappears is noticed late. By default, `connect` fails after about 6 minutes: put it
+//!   in a `tokio::time::timeout`. An association ends 3 to 10 minutes after the last answer. To notice
+//!   it earlier, use [`set_association_params`][SocketOptions::set_association_params],
+//!   [`set_rto_info`][SocketOptions::set_rto_info] and
+//!   [`set_peer_address_params`][SocketOptions::set_peer_address_params], which sets the heartbeat.
 //!
 //! # The end of an association
 //!
