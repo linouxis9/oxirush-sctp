@@ -26,6 +26,8 @@ Calls that waited for ever, or for too long:
   full send buffer it waited for the peer. It could also return the error 108 (`ESHUTDOWN`).
 - `send` on an endpoint returns `BrokenPipe` when its association ends. With a full send buffer it
   waited for ever, and so did the sends to other peers.
+- `send` on an endpoint goes on when its peer reads, with `net.sctp.sndbuf_policy=1` too. It waited for
+  ever if another peer did not read.
 - `send` fails if the association ended before `accept` returned its socket.
 - `recv` returns `None` on a socket that `ConnectedSocket::try_from` made after this side had shut the
   association down.

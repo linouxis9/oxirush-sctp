@@ -20,6 +20,10 @@ use std::task::{Context, Poll};
 /// The associations share the buffers of the socket, so one slow peer can block the others. With a
 /// [`Listener`][crate::Listener], each association has its own buffers.
 ///
+/// The kernel settings `net.sctp.sndbuf_policy=1` and `net.sctp.rcvbuf_policy=1` do the same for an
+/// endpoint. They count for the sockets that you create after you set them. With the first one, `send`
+/// needs the time driver of the Tokio runtime.
+///
 /// Call [`recv`][Self::recv] in a loop even if you only send. What arrives stays in the receive buffer
 /// until you read it, and a full buffer blocks every association.
 ///

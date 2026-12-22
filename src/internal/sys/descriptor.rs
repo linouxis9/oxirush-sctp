@@ -47,6 +47,13 @@ pub(crate) fn sctp_peeloff_internal(
     }
 }
 
+/// Whether each association of an endpoint has a send buffer of its own. Linux looks at the
+/// setting when it makes the socket, and has no option that tells it.
+pub(crate) fn sndbuf_policy() -> bool {
+    std::fs::read("/proc/sys/net/sctp/sndbuf_policy")
+        .is_ok_and(|setting| setting.trim_ascii() != b"0")
+}
+
 pub(crate) fn sctp_socket_internal(
     domain: libc::c_int,
     assoc: crate::SocketToAssociation,

@@ -2,6 +2,8 @@
 //! What the sends of an endpoint return when the association that they go to ends while they
 //! wait for room in the send buffer. No task receives, unless a test says so.
 
+mod namespace;
+
 use oxirush_sctp::*;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -309,6 +311,59 @@ async fn an_endpoint_that_only_sends_leaves_nothing_unread() {
         }
         assert_eq!(unread(&endpoint), 0, "asked {asked}");
     }
+}
+
+/// Each association has a send buffer of its own with `net.sctp.sndbuf_policy=1`, and Linux does not
+/// say when one has room again while another is full: the sends to a peer that reads go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn a_full_peer_in_network_namespace_leaves_the_others() {
+    if !namespace::is_own() {
+        return;
+    }
+    let endpoint = endpoint();
+    let (_full, association) = peer_of(&endpoint).await;
+    fill(&endpoint, association).await;
+    let mut readers = Vec::new();
+    for kind in 0..3 {
+        let (peer, association) = peer_of(&endpoint).await;
+        readers.push(tokio::spawn(async move {
+            let mut received = 0;
+            while received < 100 {
+                let message = peer.recv().await.unwrap().unwrap();
+                received += usize::from(matches!(message, NotificationOrData::Data(_)));
+            }
+        }));
+        for _ in 0..100 {
+            let sent = tokio::time::timeout(WAIT, send_by(kind, &endpoint, association)).await;
+            sent.expect("a send to a peer that reads waits").unwrap();
+        }
+    }
+    let endpoint = Arc::into_inner(endpoint).unwrap();
+    let (peer, association) = peer_of(&endpoint).await;
+    let (writer, _reader) = driver::spawn(endpoint, driver::DriverConfig::default()).unwrap();
+    for _ in 0..100 {
+        let sent = writer.send(association, vec![7; 1000], SendOptions::new());
+        sent.await.unwrap();
+    }
+    readers.push(tokio::spawn(async move {
+        for _ in 0..100 {
+            peer.recv().await.unwrap().unwrap();
+        }
+    }));
+    for reader in readers {
+        let read = tokio::time::timeout(WAIT, reader).await;
+        read.expect("a peer that reads waits for its messages")
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_full_peer_leaves_the_others_with_a_buffer_for_each() {
+    namespace::run(
+        "a_full_peer_in_network_namespace_leaves_the_others",
+        "sysctl -qw net.sctp.sndbuf_policy=1",
+    );
 }
 
 /// A send may wait on another runtime than the one of its endpoint. When that ends, the sends that

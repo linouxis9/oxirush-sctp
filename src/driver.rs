@@ -7,7 +7,8 @@
 //! The driver never waits for a batch to fill.
 //!
 //! The messages of one association stay in order. With a [`OneToManyEndpoint`], the associations
-//! take turns.
+//! take turns, and one peer that does not read stops the messages to all of them. Give each association
+//! its own socket and driver to avoid this.
 //!
 //! # Examples
 //!

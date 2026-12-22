@@ -215,9 +215,10 @@ impl SocketCore {
     }
 
     fn register(fd: OwnedFd, style: SocketToAssociation) -> std::io::Result<Self> {
-        let io = Io::new(fd)?;
+        let mut io = Io::new(fd)?;
         if style == SocketToAssociation::OneToMany {
             io.watch_changes()?;
+            io.by_timer = sys::sndbuf_policy();
         }
         Ok(Self {
             io: Arc::new(io),

@@ -5,6 +5,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
@@ -23,6 +24,9 @@ pub(super) struct Io {
     // The runtime of `fd`, and so of `changes`: the send may wait on another one, whose end must
     // not end it.
     runtime: Handle,
+    // Each association has a send buffer of its own (`net.sctp.sndbuf_policy`). Linux does not
+    // say when one has room again while another is full: a timer tries a send that waits again.
+    pub(super) by_timer: bool,
     // How many such changes there were, from 1. A send that finds no room compares it with what
     // it was before, once it waits.
     count: AtomicU64,
@@ -36,6 +40,7 @@ impl Io {
             changed: Notify::new(),
             changes: OnceLock::new(),
             runtime: Handle::current(),
+            by_timer: false,
             count: AtomicU64::new(1),
         })
     }
@@ -69,14 +74,21 @@ impl Io {
 
     // Completes when a send that found no room may be taken, or fail, although the socket is
     // not writable: the socket has an error, an association has changed, `wake_senders` was
-    // called after the first poll, or, with `shutdown`, the peer has shut the association down.
-    // It returns whether it was the last of these, which Tokio tells again at each wait.
-    async fn wait_to_send(&self, shutdown: bool) -> bool {
+    // called after the first poll, the time `limit` is over, or, with `shutdown`, the peer has
+    // shut the association down. It returns whether it was the last of these, which Tokio tells
+    // again at each wait.
+    async fn wait_to_send(&self, shutdown: bool, limit: Option<Duration>) -> bool {
         let mut told = pin!(self.changed.notified());
         let mut error = pin!(self.cleared(&self.fd, Interest::ERROR));
         let mut change = pin!(async {
             match self.changes.get() {
                 Some(fd) => self.cleared(fd, Interest::READABLE).await,
+                None => std::future::pending().await,
+            }
+        });
+        let mut over = pin!(async {
+            match limit {
+                Some(limit) => tokio::time::sleep(limit).await,
                 None => std::future::pending().await,
             }
         });
@@ -89,7 +101,8 @@ impl Io {
             }
             let ready = told.as_mut().poll(cx).is_ready()
                 || error.as_mut().poll(cx).is_ready()
-                || change.as_mut().poll(cx).is_ready();
+                || change.as_mut().poll(cx).is_ready()
+                || over.as_mut().poll(cx).is_ready();
             if ready {
                 Poll::Ready(false)
             } else {
@@ -124,6 +137,8 @@ pub(super) struct Wait {
     until: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
     // The send was told that the read side is closed.
     shutdown: bool,
+    // How many times it has begun to wait.
+    times: u32,
 }
 
 /// What a poll of a `Wait` found.
@@ -147,8 +162,14 @@ impl Wait {
         let begins = self.until.is_none();
         let shutdown = shutdown && !self.shutdown;
         let until = self.until.get_or_insert_with(|| {
+            // From 1 ms to 128 ms: a peer that reads gives room soon
+            let limit = Duration::from_millis(1 << self.times.min(7));
+            self.times += 1;
             let io = io.clone();
-            Box::pin(async move { io.wait_to_send(shutdown).await })
+            Box::pin(async move {
+                io.wait_to_send(shutdown, io.by_timer.then_some(limit))
+                    .await
+            })
         });
         match until.as_mut().poll(cx) {
             Poll::Ready(shutdown) => {
@@ -188,7 +209,7 @@ mod tests {
     #[test]
     fn a_wait_to_send_ends_for_each_reason() {
         crate::bounded(|| async {
-            for reason in ["told", "an error", "a change", "a shutdown"] {
+            for reason in ["told", "an error", "a change", "a shutdown", "the time"] {
                 let style = if reason == "a change" {
                     OneToMany
                 } else {
@@ -209,7 +230,8 @@ mod tests {
                     Some(listener) => Some(listener.accept().await.unwrap()),
                     None => None,
                 };
-                let mut wait = std::pin::pin!(core.io.wait_to_send(true));
+                let limit = (reason == "the time").then_some(std::time::Duration::from_millis(1));
+                let mut wait = std::pin::pin!(core.io.wait_to_send(true, limit));
                 std::future::poll_fn(|cx| {
                     assert!(wait.as_mut().poll(cx).is_pending(), "{reason}");
                     Poll::Ready(())
@@ -218,6 +240,7 @@ mod tests {
                 let (peer, closed) = bound(OneToOne);
                 match reason {
                     "told" => core.io.wake_senders(),
+                    "the time" => {}
                     "a shutdown" => {
                         let (peer, _) = accepted.as_ref().unwrap();
                         peer.shutdown(std::net::Shutdown::Write).unwrap();
