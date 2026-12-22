@@ -266,6 +266,51 @@ async fn a_shutdown_by_the_peer_is_passed_on_to_a_caller_who_asked() {
     }
 }
 
+/// The octets that Linux keeps for `endpoint` until a task receives.
+fn unread(endpoint: &OneToManyEndpoint) -> u32 {
+    let mut memory = [0_u32; 9];
+    let mut length = size_of_val(&memory) as libc::socklen_t;
+    // Safety: `memory` has room for the `length` octets that the call may write.
+    let result = unsafe {
+        libc::getsockopt(
+            endpoint.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MEMINFO,
+            memory.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    memory[0]
+}
+
+/// An endpoint that only sends need not receive if its peers send nothing: Linux keeps nothing
+/// for it. The notifications of the associations that come and go would fill the receive buffer,
+/// and Linux then drops the packets of new peers.
+#[tokio::test]
+async fn an_endpoint_that_only_sends_leaves_nothing_unread() {
+    for asked in [false, true] {
+        let endpoint = endpoint();
+        if asked {
+            let events = [Event::Association, Event::Shutdown];
+            endpoint.options().subscribe_events(&events).unwrap();
+            endpoint.options().unsubscribe_events(&events).unwrap();
+        }
+        let listener = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(5).unwrap();
+        let address = listener.local_addr().unwrap();
+        for _ in 0..3 {
+            let sent = endpoint.send_to(address, b"hello", SendOptions::new());
+            sent.await.unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            assert!(peer.recv().await.unwrap().is_some());
+            peer.close(WAIT).await.unwrap();
+        }
+        assert_eq!(unread(&endpoint), 0, "asked {asked}");
+    }
+}
+
 /// The peer aborts its association, the only one of the endpoint: Linux does not say that the
 /// socket is writable. The endpoint sends to a new peer after that.
 #[tokio::test]
@@ -284,8 +329,22 @@ async fn an_abort_ends_the_sends_that_wait() {
     sent.expect("a send to a new peer waits").unwrap();
 }
 
-/// The same while the threads of the runtime are busy, which look at the socket at any point
-/// of the abort.
+/// A caller who subscribes to the same events and unsubscribes leaves the crate its own: the sends
+/// that wait still end.
+#[tokio::test]
+async fn an_unsubscribed_event_still_ends_the_sends_that_wait() {
+    let endpoint = endpoint();
+    let (peer, association) = peer_of(&endpoint).await;
+    let senders = waiting(&endpoint, association).await;
+    let events = [Event::Association, Event::Shutdown];
+    endpoint.options().subscribe_events(&events).unwrap();
+    endpoint.options().unsubscribe_events(&events).unwrap();
+    abort(peer);
+    end(senders, "an abort by the peer").await;
+}
+
+/// An abort while the threads of the runtime are busy, which look at the socket at any point
+/// of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn an_abort_ends_the_sends_that_wait_whenever_the_runtime_looks() {
     let busy: Vec<_> = (0..2)

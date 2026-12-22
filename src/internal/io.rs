@@ -135,6 +135,10 @@ pub(super) enum Waited {
 }
 
 impl Wait {
+    pub(super) fn has_begun(&self) -> bool {
+        self.until.is_some()
+    }
+
     /// `shutdown` is whether Linux closes the read side of this socket when the peer shuts down.
     pub(super) fn poll(&mut self, io: &Arc<Io>, shutdown: bool, cx: &mut Context<'_>) -> Waited {
         let begins = self.until.is_none();
@@ -190,7 +194,7 @@ mod tests {
                 let (core, address) = bound(style);
                 if style == OneToMany {
                     sys::sctp_listen_internal(core.as_fd(), 1).unwrap();
-                    core.io.watch_changes();
+                    core.hear_of_changes();
                 }
                 let accepted = (reason == "a shutdown").then(|| {
                     let (listener, address) = bound(OneToOne);

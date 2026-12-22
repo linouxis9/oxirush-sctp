@@ -25,22 +25,22 @@ fn event_enabled(socket: &impl AsRawFd, event: Event) -> bool {
 }
 
 /// An event that the kernel refuses is not offered: every `Event` subscribes and
-/// unsubscribes, one by one and together. The association changes are always subscribed in the
-/// kernel, for the crate, and so are the shutdowns of a one-to-many socket.
+/// unsubscribes, one by one and together. A one-to-one socket always has the association changes
+/// subscribed in the kernel, for the crate.
 #[tokio::test]
 async fn every_event_that_is_offered_can_be_subscribed() {
     let events = [
         Event::Association,
-        Event::Shutdown,
         Event::Address,
         Event::PeerError,
+        Event::Shutdown,
         Event::PartialDelivery,
         Event::SenderDry,
         Event::SendFailure,
     ];
     for (style, of_the_crate) in [
         (SocketToAssociation::OneToOne, &events[..1]),
-        (SocketToAssociation::OneToMany, &events[..2]),
+        (SocketToAssociation::OneToMany, &events[..0]),
     ] {
         let socket = Socket::new_v4(style).unwrap();
         for event in events {

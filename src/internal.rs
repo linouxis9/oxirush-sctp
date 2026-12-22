@@ -66,12 +66,13 @@ pub(crate) struct SocketCore {
     // association once, to the call that happens to be there, or not at all: each call records
     // it here, and repeats it.
     ends: Ends,
-    // The association changes are subscribed for the crate alone and not passed on to the
-    // caller, who has not asked for them: `recv` of a one-to-one socket, and the sends of an
-    // endpoint that wait, learn of the end of an association through them.
+    // Whether the crate has subscribed to its own events (`own_events`). `recv` of a socket of
+    // one association, and the sends of an endpoint that wait, learn of the end of an
+    // association through them.
+    hears: Mutex<bool>,
+    // The caller has not asked for the association changes: they are not passed on.
     quiet_changes: AtomicBool,
-    // The same of the notification that the peer shuts an association down. The sends that wait
-    // learn of it through the notification if `tells_shutdown` is false.
+    // The same of the notification that the peer shuts an association down.
     quiet_shutdowns: AtomicBool,
     // The association came up while its changes were the crate's alone: the notification of
     // that, which comes first, is not passed on to a caller who subscribes to them later.
@@ -143,26 +144,26 @@ impl SocketCore {
         // peeled-off sockets inherit the setting.
         sys::request_rcvinfo_internal(fd.as_fd())?;
         let core = Self::register(fd, style)?;
-        core.hear_of_the_end()?;
+        if style == SocketToAssociation::OneToOne {
+            core.hear_of_the_end()?;
+        }
         Ok(core)
     }
 
-    // Subscribes to the association changes for the crate alone. They make the socket
-    // readable when an association ends. Linux reports an abort as an error alone otherwise,
-    // which wakes `recv` of a one-to-one socket and not a caller of `poll_recv`, who waits for
-    // the socket to be readable; and it tells an endpoint nothing. An endpoint subscribes to the
-    // shutdowns of the peers too, and the sockets that it peels off have its subscriptions.
-    fn hear_of_the_end(&self) -> std::io::Result<()> {
-        for event in self.own_events() {
-            if !sys::sctp_event_subscribed_internal(self.as_fd(), *event)? {
-                sys::sctp_subscribe_event_internal(self.as_fd(), *event, true)?;
-                self.pass_on(*event, false);
-            }
+    // Subscribes to the crate's own events, once: it returns whether this call did. They make
+    // the socket readable when an association ends. Linux reports an abort as an error alone
+    // otherwise, which wakes `recv` of a one-to-one socket and not a caller of `poll_recv`, who
+    // waits for the socket to be readable; and it tells an endpoint nothing.
+    fn hear_of_the_end(&self) -> std::io::Result<bool> {
+        let mut hears = lock(&self.hears);
+        if *hears {
+            return Ok(false);
         }
-        Ok(())
+        sys::sctp_subscribe_events_internal(self.as_fd(), self.own_events(), true)?;
+        *hears = true;
+        Ok(true)
     }
 
-    // The events that the crate has subscribed for itself.
     fn own_events(&self) -> &'static [Event] {
         if self.tells_shutdown {
             &[Event::Association]
@@ -171,14 +172,28 @@ impl SocketCore {
         }
     }
 
-    // Sets whether the caller gets the notifications of `event`, one of those that the crate may
-    // have for itself.
+    // Has a send that found no room hear of the changes of the associations. An endpoint
+    // subscribes to them now and not before: Linux keeps the notifications until a task
+    // receives. They fill the receive buffer of an endpoint that only sends, and Linux then
+    // drops the packets of new associations.
+    fn hear_of_changes(&self) {
+        if self.tells_shutdown {
+            return;
+        }
+        self.io.watch_changes();
+        if self.hear_of_the_end().is_ok_and(|begins| begins) {
+            // An association may have ended since the sends that wait were tried
+            self.io.wake_senders();
+        }
+    }
+
+    // Sets whether the caller gets the notifications of `event`.
     fn pass_on(&self, event: Event, on: bool) {
-        let quiet = match event {
-            Event::Shutdown => &self.quiet_shutdowns,
-            _ => &self.quiet_changes,
-        };
-        quiet.store(!on, Ordering::Release);
+        match event {
+            Event::Association => self.quiet_changes.store(!on, Ordering::Release),
+            Event::Shutdown => self.quiet_shutdowns.store(!on, Ordering::Release),
+            _ => {}
+        }
     }
 
     // Whether `notification` is not for the caller: an association change or a shutdown that
@@ -207,8 +222,9 @@ impl SocketCore {
             has_pending: AtomicBool::new(false),
             max_message_size: AtomicUsize::new(DEFAULT_MAX_MESSAGE_SIZE),
             ends: Ends::default(),
-            quiet_changes: AtomicBool::new(false),
-            quiet_shutdowns: AtomicBool::new(false),
+            hears: Mutex::new(false),
+            quiet_changes: AtomicBool::new(true),
+            quiet_shutdowns: AtomicBool::new(true),
             quiet_comm_up: AtomicBool::new(false),
             sending: Mutex::new(()),
             polled_wait: Mutex::new(Wait::default()),
@@ -225,6 +241,10 @@ impl SocketCore {
     pub(crate) fn import(fd: OwnedFd) -> std::io::Result<Self> {
         sys::request_rcvinfo_internal(fd.as_fd())?;
         let core = Self::from_association(fd)?;
+        for event in [Event::Association, Event::Shutdown] {
+            let on = sys::sctp_event_subscribed_internal(core.as_fd(), event)?;
+            core.pass_on(event, on);
+        }
         core.hear_of_the_end()?;
         if core.association_is_gone() {
             // Its end came before the subscription: `recv` does not wait for it
@@ -321,7 +341,8 @@ impl SocketCore {
     }
 
     fn accepted(&self, fd: OwnedFd) -> std::io::Result<Self> {
-        let accepted = Self::from_association(fd)?;
+        let mut accepted = Self::from_association(fd)?;
+        accepted.hears = Mutex::new(*lock(&self.hears));
         accepted.inherit(self);
         Ok(accepted)
     }
@@ -356,6 +377,8 @@ impl SocketCore {
                 format!("association {assoc_id} has a message that is received in part"),
             ));
         }
+        // The new socket has the subscriptions that this one has now
+        let hears = lock(&self.hears);
         let peeled = sys::sctp_peeloff_internal(self.as_fd(), assoc_id).map_err(|error| {
             // Linux's answer for an association that the endpoint does not have
             if error.raw_os_error() == Some(libc::EINVAL) {
@@ -369,7 +392,13 @@ impl SocketCore {
         })?;
         let mut peeled = Self::from_association(peeled)?;
         peeled.tells_shutdown = false;
+        peeled.hears = Mutex::new(*hears);
         peeled.inherit(self);
+        drop(hears);
+        if peeled.hear_of_the_end()? && peeled.association_is_gone() {
+            // Its end came before the subscription: `recv` does not wait for it
+            peeled.end_reads();
+        }
         // The sends to the association that wait have none on this socket any more
         self.io.wake_senders();
         Ok(peeled)
@@ -665,13 +694,16 @@ impl SocketCore {
             if self.io.is_writable(cx) {
                 return Poll::Pending;
             }
-            if !self.tells_shutdown {
-                self.io.watch_changes();
-            }
-            let again = match wait.poll(&self.io, self.tells_shutdown, cx) {
-                Waited::Begins => count != self.io.count(),
-                Waited::GoesOn => false,
-                Waited::Ends => true,
+            // A socket that has not been tried yet may have room, for example a new one
+            let again = if count == 0 && !wait.has_begun() {
+                true
+            } else {
+                self.hear_of_changes();
+                match wait.poll(&self.io, self.tells_shutdown, cx) {
+                    Waited::Begins => count != self.io.count(),
+                    Waited::GoesOn => false,
+                    Waited::Ends => true,
+                }
             };
             if again {
                 if let Some(sent) = unless_it_blocks(attempt()) {
@@ -1008,15 +1040,15 @@ impl SocketCore {
     }
 
     pub(crate) fn subscribe_events(&self, events: &[Event], on: bool) -> std::io::Result<()> {
-        // The crate's own events stay subscribed, and are passed on or not
-        let (own, others): (Vec<Event>, Vec<Event>) = events
-            .iter()
-            .partition(|event| self.own_events().contains(event));
-        sys::sctp_subscribe_events_internal(self.as_fd(), &others, on)?;
-        for event in own {
-            self.pass_on(event, on);
+        // Those of the crate stay subscribed, and are no longer passed on
+        let hears = lock(&self.hears);
+        let stays = |event: &&Event| !on && *hears && self.own_events().contains(event);
+        let changed: Vec<Event> = events.iter().filter(|e| !stays(e)).copied().collect();
+        // Before the subscription, or a task that receives now would not pass the first one on
+        for event in events {
+            self.pass_on(*event, on);
         }
-        Ok(())
+        sys::sctp_subscribe_events_internal(self.as_fd(), &changed, on)
     }
 
     // Sends `payload` with `options`, to `to` or to association `assoc_id`, which a one-to-one
