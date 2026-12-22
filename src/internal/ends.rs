@@ -23,18 +23,22 @@ impl End {
         .then_some(Self::Error(error))
     }
 
-    /// The end that `notification` tells. The one of an abort by the peer has the
-    /// causes of the abort. Without any, the association is taken as lost.
+    /// The end that `notification` tells. When the peer aborted, `info` has the causes. When Linux
+    /// aborted, because the peer broke the protocol, there is a `cause` alone. Without either, the
+    /// association is taken as lost.
     pub(super) fn of_notification(notification: &Notification) -> Option<Self> {
         let Notification::AssociationChange(change) = notification else {
             return None;
         };
         match change.state {
             AssocChangeState::ShutdownComplete => Some(Self::ShutDown),
-            AssocChangeState::CommLost if change.info.is_empty() => {
-                Some(Self::Error(libc::ETIMEDOUT))
-            }
-            AssocChangeState::CommLost => Some(Self::Error(libc::ECONNRESET)),
+            AssocChangeState::CommLost => Some(Self::Error(if !change.info.is_empty() {
+                libc::ECONNRESET
+            } else if change.cause != 0 {
+                libc::ECONNABORTED
+            } else {
+                libc::ETIMEDOUT
+            })),
             _ => None,
         }
     }
@@ -166,13 +170,14 @@ mod tests {
         }
     }
 
-    /// Linux puts the causes of the peer's abort in the notification of it.
+    /// Linux puts the causes of the peer's abort in the notification of it, and says of its own
+    /// abort the cause alone.
     #[test]
     fn the_notification_of_an_abort_has_its_causes() {
-        let change = |state, info: &[u8]| {
+        let change = |state, cause, info: &[u8]| {
             Notification::AssociationChange(crate::AssociationChange {
                 state,
-                cause: 0,
+                cause,
                 outbound_streams: 0,
                 inbound_streams: 0,
                 assoc_id: 0,
@@ -180,13 +185,20 @@ mod tests {
             })
         };
         let lost = AssocChangeState::CommLost;
-        for (state, info, end) in [
-            (lost, &[0, 12, 0, 4][..], Some(End::Error(libc::ECONNRESET))),
-            (lost, &[], Some(End::Error(libc::ETIMEDOUT))),
-            (AssocChangeState::ShutdownComplete, &[], Some(End::ShutDown)),
-            (AssocChangeState::CommUp, &[], None),
+        let (reset, aborted) = (libc::ECONNRESET, libc::ECONNABORTED);
+        for (state, cause, info, end) in [
+            (lost, 12, &[0, 12, 0, 4][..], Some(End::Error(reset))),
+            (lost, 13, &[], Some(End::Error(aborted))),
+            (lost, 0, &[], Some(End::Error(libc::ETIMEDOUT))),
+            (
+                AssocChangeState::ShutdownComplete,
+                0,
+                &[],
+                Some(End::ShutDown),
+            ),
+            (AssocChangeState::CommUp, 0, &[], None),
         ] {
-            assert_eq!(End::of_notification(&change(state, info)), end);
+            assert_eq!(End::of_notification(&change(state, cause, info)), end);
         }
     }
 
