@@ -303,41 +303,53 @@ async fn the_queue_has_a_limit_in_octets() {
     );
 }
 
-/// The end of the association: the reader ends, and the writer's sends fail.
+/// The end that the reader has returned stops the writer too: the next `send` fails, and no
+/// message is accepted that nobody gets.
 #[tokio::test]
 async fn the_end_of_the_association_ends_the_reader_and_the_writer() {
-    let (client, server) = pair().await;
-    let (writer, mut reader) = driver::spawn(server, DriverConfig::default()).unwrap();
-    client.send(b"last", SendOptions::new()).await.unwrap();
-    client.close(WAIT).await.unwrap();
-    match tokio::time::timeout(WAIT, reader.recv()).await.unwrap() {
-        Some(Ok(NotificationOrData::Data(message))) => assert_eq!(message.payload, b"last"),
-        other => panic!("{other:?}"),
-    }
-    assert!(
-        tokio::time::timeout(WAIT, reader.recv())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let deadline = Instant::now() + WAIT;
-    loop {
-        match writer.send(b"late".to_vec(), SendOptions::new()).await {
-            Ok(()) => {}
-            Err(SendError::Closed(error)) => {
-                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-                break;
-            }
-            Err(other) => panic!("{other}"),
+    for (aborted, end) in [
+        (false, std::io::ErrorKind::BrokenPipe),
+        (true, std::io::ErrorKind::ConnectionReset),
+    ] {
+        let (client, server) = pair().await;
+        let (writer, mut reader) = driver::spawn(server, DriverConfig::default()).unwrap();
+        if aborted {
+            client.abort(b"").unwrap();
+        } else {
+            client.close(WAIT).await.unwrap();
         }
-        assert!(Instant::now() < deadline, "the writer never stopped");
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        while let Some(received) = tokio::time::timeout(WAIT, reader.recv()).await.unwrap() {
+            assert_eq!(error_kind(received), Some(end));
+        }
+        for error in [
+            writer.send(b"late".to_vec(), SendOptions::new()).await,
+            writer.try_send(b"late".to_vec(), SendOptions::new()),
+        ] {
+            assert_eq!(error_kind(error.map_err(std::io::Error::from)), Some(end));
+        }
+        assert_eq!(writer.overload().failed, 0);
     }
-    assert!(writer.overload().failed >= 1);
-    assert!(matches!(
-        writer.try_send(Vec::new(), SendOptions::new()),
-        Err(SendError::Closed(_) | SendError::Empty)
-    ));
+}
+
+/// A batch of 0 messages would send nothing.
+#[tokio::test]
+#[should_panic(expected = "invalid batch: expected at least 1, found 0")]
+async fn a_batch_of_0_messages_is_refused() {
+    let (client, _server) = pair().await;
+    let mut config = DriverConfig::default();
+    config.batch = 0;
+    let _ = driver::spawn(client, config);
+}
+
+/// The driver needs the timers of the runtime: `spawn` says so, not a task that nobody sees.
+#[test]
+#[should_panic(expected = "timers are disabled")]
+fn a_driver_does_not_start_without_timers() {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_io().build().unwrap().block_on(async {
+        let (client, _server) = pair().await;
+        let _ = driver::spawn(client, DriverConfig::default());
+    });
 }
 
 /// An endpoint, and a peer that has an association with it, whose ID at the endpoint the

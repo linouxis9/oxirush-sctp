@@ -901,13 +901,18 @@ impl Reader {
 /// # }
 /// ```
 pub fn spawn<S: Batched>(socket: S, config: DriverConfig) -> std::io::Result<(Writer<S>, Reader)> {
-    assert!(config.batch > 0, "a batch of 0 messages");
+    assert!(
+        config.batch > 0,
+        "invalid batch: expected at least 1, found 0"
+    );
+    // It panics without the timers of the runtime, as the writer's task would later
+    drop(tokio::time::sleep(Duration::ZERO));
     socket.options().set_nodelay(true)?;
     let socket = Arc::new(socket);
     let (ended, receiver) = watch::channel(None);
     let shared = Arc::new(Shared::new(config));
     let (tx, rx) = mpsc::channel(config.reader_capacity.max(1));
-    let reading = tokio::spawn(read(socket.clone(), tx, config.batch));
+    let reading = tokio::spawn(read(socket.clone(), tx, shared.clone()));
     tokio::spawn(write(socket, shared.clone(), reading, ended));
     let writer = Writer {
         shared,
@@ -920,8 +925,16 @@ pub fn spawn<S: Batched>(socket: S, config: DriverConfig) -> std::io::Result<(Wr
 async fn read<S: Batched>(
     socket: Arc<S>,
     tx: mpsc::Sender<std::io::Result<NotificationOrData>>,
-    batch: usize,
+    shared: Arc<Shared>,
 ) {
+    let batch = shared.config.batch;
+    // The association of a connected socket has ended: the writer accepts nothing more once the
+    // reader has said so
+    let end = |kind, text: String| {
+        if S::ONE_ASSOCIATION {
+            shared.close((kind, text));
+        }
+    };
     let mut out = Vec::with_capacity(batch);
     loop {
         out.clear();
@@ -939,8 +952,10 @@ async fn read<S: Batched>(
         };
         match received {
             None => return,
-            // The end of the association of a connected socket
-            Some(Ok(0)) => return,
+            Some(Ok(0)) => {
+                let text = "the association was shut down";
+                return end(std::io::ErrorKind::BrokenPipe, text.into());
+            }
             Some(Ok(_)) => {
                 for item in out.drain(..) {
                     if tx.send(Ok(item)).await.is_err() {
@@ -951,6 +966,9 @@ async fn read<S: Batched>(
             Some(Err(error)) => {
                 // A message that was discarded leaves the socket readable: the others go on.
                 let lasting = error.kind() != std::io::ErrorKind::InvalidData;
+                if lasting {
+                    end(error.kind(), error.to_string());
+                }
                 if tx.send(Err(error)).await.is_err() || lasting {
                     return;
                 }
