@@ -64,6 +64,7 @@ async fn connect_endpoint(
 
 mod connected_socket;
 mod listener;
+mod namespace;
 #[cfg(target_os = "linux")]
 mod options;
 mod socket;

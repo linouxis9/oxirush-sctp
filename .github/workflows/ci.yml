@@ -31,11 +31,14 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@v2
-      # The tests open associations over loopback, and two of them send 4 MiB.
+      # The tests open associations over loopback, and two of them send 4 MiB. Some make a network
+      # namespace without root, which Ubuntu refuses by default.
       - name: Load SCTP
         run: |
+          uname -r
           sudo modprobe sctp
           sudo sysctl -w net.core.wmem_max=8388608 net.core.rmem_max=8388608
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test
       - run: cargo test --release
 
@@ -45,7 +48,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - run: sudo modprobe sctp
+      - name: Load SCTP
+        run: |
+          sudo modprobe sctp
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo update -Z direct-minimal-versions
       - run: cargo test
 

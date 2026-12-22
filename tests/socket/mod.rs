@@ -154,7 +154,7 @@ async fn test_connect_no_listen_failure() {
 #[tokio::test]
 #[ignore]
 async fn connect_in_network_namespace_times_out() {
-    if std::env::var_os("SCTP_RS_TEST_IN_NETNS").is_none() {
+    if !crate::namespace::is_own() {
         return;
     }
     let client_socket = create_client_socket(SocketToAssociation::OneToOne, true);
@@ -191,24 +191,8 @@ async fn connect_in_network_namespace_times_out() {
 
 #[test]
 fn connect_reports_why_the_association_did_not_start() {
-    let status = std::process::Command::new("unshare")
-        .args(["--user", "--map-root-user", "--net", "--", "sh", "-c"])
-        .arg(
-            "ip link set lo up && ip address add 10.98.0.1/32 dev lo \
-             && ip route add 10.99.0.0/16 dev lo src 10.98.0.1 && exec \"$0\" \"$@\"",
-        )
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "socket::connect_in_network_namespace_times_out",
-            "--ignored",
-        ])
-        .env("SCTP_RS_TEST_IN_NETNS", "1")
-        .status();
-    match status.map(|status| status.code()) {
-        Ok(Some(0)) => {}
-        // The test harness exits with 101 when a test fails.
-        Ok(Some(101)) => panic!("`connect_in_network_namespace_times_out` failed"),
-        other => eprintln!("no network namespace with `ip` ({other:?}); skipping"),
-    }
+    crate::namespace::run(
+        "socket::connect_in_network_namespace_times_out",
+        "ip address add 10.98.0.1/32 dev lo && ip route add 10.99.0.0/16 dev lo src 10.98.0.1",
+    );
 }

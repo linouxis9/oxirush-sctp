@@ -3,6 +3,8 @@
 //! what every later call returns: one test for each row of the table of the documentation.
 //! No call waits for an association that is gone.
 
+mod namespace;
+
 use oxirush_sctp::*;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
@@ -871,7 +873,7 @@ async fn the_receive_loop_of_the_documentation_ends_when_the_peer_closes() {
 #[tokio::test]
 #[ignore]
 async fn a_lost_peer_in_network_namespace_is_a_time_out() {
-    if std::env::var_os("SCTP_RS_TEST_IN_NETNS").is_none() {
+    if !namespace::is_own() {
         return;
     }
     let socket = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
@@ -926,23 +928,7 @@ async fn a_lost_peer_in_network_namespace_is_a_time_out() {
 
 #[test]
 fn a_lost_peer_is_a_time_out_on_every_call() {
-    let status = std::process::Command::new("unshare")
-        .args(["--user", "--map-root-user", "--net", "--", "sh", "-c"])
-        .arg("ip link set lo up && exec \"$0\" \"$@\"")
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_lost_peer_in_network_namespace_is_a_time_out",
-            "--ignored",
-        ])
-        .env("SCTP_RS_TEST_IN_NETNS", "1")
-        .status();
-    match status.map(|status| status.code()) {
-        Ok(Some(0)) => {}
-        // The test harness exits with 101 when a test fails.
-        Ok(Some(101)) => panic!("`a_lost_peer_in_network_namespace_is_a_time_out` failed"),
-        other => eprintln!("no network namespace with `ip` ({other:?}); skipping"),
-    }
+    namespace::run("a_lost_peer_in_network_namespace_is_a_time_out", "true");
 }
 
 /// `close` loses nothing of what was sent, where a drop with an unread message aborts
