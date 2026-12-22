@@ -1,5 +1,5 @@
-//! A server sets its options, accepts several associations, prints the status of each and
-//! tells from notifications how it ends: its peer shut it down, or aborted it.
+//! A server with one task for each association. It prints each message, and how the association
+//! ended.
 //!
 //! ```text
 //! cargo run --example server

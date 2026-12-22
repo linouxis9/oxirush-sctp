@@ -45,6 +45,11 @@ impl Listener {
     ///
     /// The association inherits the options and the event subscriptions of the listener. Several tasks
     /// can call this at the same time.
+    ///
+    /// # Errors
+    ///
+    /// Any error of the kernel, such as too many open files. The listener still works, but the next call
+    /// can fail at once: wait a moment before you call again.
     pub async fn accept(&self) -> std::io::Result<(ConnectedSocket, SocketAddr)> {
         let (core, address) = self.core.accept().await?;
         Ok((ConnectedSocket::from_core(core), address))

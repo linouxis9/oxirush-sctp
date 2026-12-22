@@ -15,7 +15,7 @@
 //!
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // Stream 1. 60 is the payload protocol identifier of NGAP
+//!     // Stream 1, and the payload protocol identifier 60, which is NGAP
 //!     let options = SendOptions::new().stream(1).ppid(60);
 //!
 //!     let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
@@ -67,13 +67,20 @@
 //!   them at once.
 //! - A client that is not bound offers every address of the host to its peer. Call [`Socket::bind`]
 //!   first to offer one address only.
-//! - A message must fit in the send buffer. If a message is longer than the receive buffer of the
-//!   peer, it can take seconds, or never arrive. [`SocketOptions`] changes the size of both
-//!   buffers.
+//! - A message must fit in the send buffer.
+//!   [`set_send_buffer_size`][SocketOptions::set_send_buffer_size] changes its size.
+//! - The default receive buffer is about 200 KB. When it is full, the sender can stop for several
+//!   seconds, and a message longer than the buffer may never arrive. Call
+//!   [`set_recv_buffer_size`][SocketOptions::set_recv_buffer_size] on the receiver.
 //! - A received message longer than 4 MiB is discarded, and `recv` returns an `InvalidData` error.
 //!   [`set_max_message_size`][SocketOptions::set_max_message_size] changes the limit.
 //! - If you drop a socket before you have read everything, messages that you sent can be lost.
 //!   [`ConnectedSocket::close`] closes without loss.
+//! - A peer that disappears is noticed late. By default, `connect` fails after about 6 minutes, and an
+//!   association ends 5 to 11 minutes after the last answer. To notice it earlier, use
+//!   [`set_init_params`][SocketOptions::set_init_params],
+//!   [`set_association_params`][SocketOptions::set_association_params] and
+//!   [`set_rto_info`][SocketOptions::set_rto_info].
 //!
 //! # The end of an association
 //!
@@ -83,11 +90,18 @@
 //! | What happened | `recv` | `send` |
 //! |---------------|--------|--------|
 //! | The peer closed or shut down | `None` | `BrokenPipe` |
-//! | The peer aborted | `ConnectionReset` | `ConnectionReset` |
+//! | The peer aborted, or closed before it had read everything | `ConnectionReset` | `ConnectionReset` |
+//! | Linux aborted, because the peer broke the protocol | `ConnectionAborted` | `ConnectionAborted` |
 //! | The peer no longer answers | `TimedOut` | `TimedOut` |
 //! | You called `shutdown(Shutdown::Write)` | the last messages of the peer, then `None` | `BrokenPipe` |
 //! | You called `shutdown(Shutdown::Read)` | `None` | still works |
 //! | You called `shutdown(Shutdown::Both)` | `None` | `BrokenPipe` |
+//!
+//! `Shutdown` is `std::net::Shutdown` here. An `InvalidData` error of `recv` is not an end: a message
+//! was too long, and the next call returns the next one.
+//!
+//! After the end, `status`, `peer_addrs` and `paths` fail with `InvalidInput`. Keep the address that
+//! `accept` returned if you need it later.
 //!
 //! This loop reads until the peer closes:
 //!

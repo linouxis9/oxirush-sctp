@@ -3,8 +3,8 @@
 //! [`spawn`] takes a socket and starts two tasks. One sends the messages that you queue with the
 //! [`Writer`]. The other receives messages, which you take from the [`Reader`].
 //!
-//! Use it when several tasks send many small messages. The task sends everything that is queued in
-//! one system call, and never waits for a batch to fill.
+//! Use it when several tasks send many small messages. One system call sends up to 64 queued messages.
+//! The driver never waits for a batch to fill.
 //!
 //! The messages of one association stay in order. With a [`OneToManyEndpoint`], the associations
 //! take turns.
@@ -51,7 +51,8 @@
 //! - Every message of the last 100 ms waited more than 5 ms.
 //! - More than 1 % of the messages waited more than 100 ms, for five intervals of 100 ms in a row.
 //!
-//! A short burst is not an overload. [`DriverConfig`] changes these values.
+//! A short burst is not an overload. The overload ends when the queue is empty, or after an interval of
+//! 100 ms in which neither is true. [`DriverConfig`] changes these values.
 //!
 //! While the queue is overloaded, [`Writer::send`] fails with [`SendError::Overloaded`]. With
 //! [`OnOverload::Wait`], it waits instead.
@@ -72,9 +73,11 @@
 //!
 //! # Closing
 //!
-//! [`Writer::close`] sends what is queued, and returns when the peer has received everything. The
-//! writer of an endpoint has [`shutdown`][Writer::shutdown], which ends one association in the same
-//! way.
+//! [`Writer::close`] sends what is queued, and returns when every message has arrived at the host of
+//! the peer.
+//!
+//! The writer of an endpoint has no `close`. Call [`shutdown`][Writer::shutdown] for each association,
+//! and read until [`Event::Association`][crate::Event::Association] has reported the end of each.
 
 use crate::internal::lock;
 use crate::{AssociationId, ConnectedSocket, NotificationOrData, OneToManyEndpoint, SendOptions};
@@ -185,7 +188,9 @@ pub enum OnOverload {
     Wait,
 }
 
-/// The error of [`Writer::send`] and [`Writer::try_send`]. The message was not queued.
+/// The error of [`Writer::send`] and [`Writer::try_send`].
+///
+/// The message was not queued. Keep a copy if you want to send it again.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SendError {
@@ -496,22 +501,24 @@ impl Writer<ConnectedSocket> {
 
     /// Closes the association without losing a message.
     ///
-    /// It sends what is queued, and waits until the peer has received everything, for `deadline` at
-    /// most. After this call, `send` fails with [`SendError::Closed`] on every clone of the writer.
+    /// It sends what is queued, and waits until every message has arrived at the host of the peer, for
+    /// `timeout` at most. The peer may not have read them yet. After this call, `send` fails with
+    /// [`SendError::Closed`] on every clone of the writer.
     ///
     /// The [`Reader`] returns the last messages of the peer, then `None`. Go on reading, or drop the
     /// reader: a peer that still has many messages to send cannot finish otherwise.
     ///
-    /// If you drop the future, the writer closes all the same. If several clones close, the earliest
-    /// deadline counts.
+    /// If you drop the future after its first poll, the writer closes all the same. If several clones
+    /// close, the earliest timeout counts.
     ///
     /// # Errors
     ///
     /// After an error, the peer may not have received every message that `send` accepted.
     ///
-    /// - `TimedOut`: the association did not end before the deadline, or the peer no longer answers. What
-    ///   is still queued is dropped.
+    /// - `TimedOut`: the association did not end within `timeout`, or the peer no longer answers. What is
+    ///   still queued is dropped.
     /// - `ConnectionReset`: the peer aborted the association.
+    /// - `ConnectionAborted`: Linux aborted the association, because the peer broke the protocol.
     /// - `BrokenPipe`: the peer shut the association down, and queued messages were dropped.
     /// - `InvalidInput`: a message was dropped earlier, because the association does not have its stream,
     ///   or because it was longer than the send buffer. The peer has received the others.
@@ -543,12 +550,12 @@ impl Writer<ConnectedSocket> {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn close(mut self, deadline: Duration) -> std::io::Result<()> {
+    pub async fn close(mut self, timeout: Duration) -> std::io::Result<()> {
         let kind = std::io::ErrorKind::BrokenPipe;
         self.shared.close((kind, "the writer was closed".into()));
         // At most 136 years, which `Instant` can hold
-        let deadline = deadline.min(Duration::from_secs(u32::MAX.into()));
-        let deadline = tokio::time::Instant::now() + deadline;
+        let timeout = timeout.min(Duration::from_secs(u32::MAX.into()));
+        let deadline = tokio::time::Instant::now() + timeout;
         self.shared.deadline.send_modify(|earliest| {
             *earliest = Some(earliest.map_or(deadline, |other| other.min(deadline)));
         });
@@ -861,10 +868,11 @@ impl Reader {
 ///
 /// It also turns on [`set_nodelay`][crate::SocketOptions::set_nodelay].
 ///
-/// Call [`Writer::close`] at the end. If you drop the reader and every writer instead, the socket is
-/// closed at once, and the peer may not receive the last messages.
+/// Set the options and subscribe to events before you call it: the driver keeps the socket.
 ///
-/// The runtime must have its time driver enabled.
+/// Call [`Writer::close`] at the end. If you drop the reader and every writer instead, the socket is
+/// closed once the queue is sent, and the peer may not receive the last messages. See
+/// [Closing][self#closing] for an endpoint.
 ///
 /// # Errors
 ///
@@ -872,7 +880,8 @@ impl Reader {
 ///
 /// # Panics
 ///
-/// Panics outside a Tokio runtime, or if [`DriverConfig::batch`] is 0.
+/// Panics outside a Tokio runtime, if the time driver of the runtime is not enabled, or if
+/// [`DriverConfig::batch`] is 0.
 ///
 /// # Examples
 ///
@@ -1131,7 +1140,7 @@ async fn write<S: Batched>(
             }
             let _ = discarding.as_mut().poll(cx);
             late.as_mut().poll(cx).map(|()| {
-                let text = "the association did not end before the deadline";
+                let text = "the association did not end within the timeout";
                 Err((std::io::ErrorKind::TimedOut, text.into()))
             })
         })

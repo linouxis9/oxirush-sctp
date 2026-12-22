@@ -61,7 +61,8 @@ impl Socket {
 
     /// Creates an IPv6 socket.
     ///
-    /// It also handles IPv4 addresses, unless you set `IPV6_V6ONLY` on it.
+    /// It also handles IPv4 addresses, unless you set `IPV6_V6ONLY` on it. It returns them as
+    /// `::ffff:192.0.2.1`. [`IpAddr::to_canonical`][std::net::IpAddr::to_canonical] converts them.
     ///
     /// # Errors
     ///
@@ -194,10 +195,12 @@ impl Socket {
     ///
     /// # Errors
     ///
-    /// - `InvalidInput`: the socket is one-to-many, or `addr` is an IPv6 address and the socket is
-    ///   IPv4.
+    /// - `InvalidInput`: the socket is one-to-many, `addr` is a wildcard address, or `addr` is an IPv6
+    ///   address and the socket is IPv4.
     /// - `ConnectionRefused`: no socket listens at `addr`.
-    /// - `TimedOut`: the peer does not answer.
+    /// - `TimedOut`: the peer does not answer. By default this takes about 6 minutes. To give up earlier,
+    ///   use `tokio::time::timeout`, or [`set_init_params`][SocketOptions::set_init_params] and
+    ///   [`set_rto_info`][SocketOptions::set_rto_info].
     ///
     /// # Examples
     ///

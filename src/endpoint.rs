@@ -132,6 +132,9 @@ impl OneToManyEndpoint {
     /// It waits while the send buffer is full. If you drop the future before it completes, nothing is
     /// sent. Several tasks can call this at the same time.
     ///
+    /// While a long message of another peer is half received, a `send` that waits learns that its
+    /// association shuts down only when somebody calls [`recv`][Self::recv].
+    ///
     /// # Errors
     ///
     /// - `InvalidInput`: the payload is empty, the association does not have the stream, or the message
@@ -149,8 +152,8 @@ impl OneToManyEndpoint {
     /// Sends a message to an address.
     ///
     /// If the endpoint has no association with this address, the kernel starts one. If the peer does not
-    /// answer, the message is lost, and this returns no error. Several tasks can call this at the same
-    /// time.
+    /// answer, the message is lost, and this returns no error. Use [`connect`][Self::connect] to learn
+    /// which peer does not answer. Several tasks can call this at the same time.
     ///
     /// # Errors
     ///
@@ -210,8 +213,8 @@ impl OneToManyEndpoint {
 
     /// Aborts one association. Messages that were not delivered are lost.
     ///
-    /// The peer gets `reason` in its notification
-    /// ([`AssociationChange::info`][crate::AssociationChange]).
+    /// The peer gets `reason` in [`AssociationChange::info`][crate::AssociationChange], after a header
+    /// of 4 octets.
     ///
     /// # Errors
     ///
@@ -276,6 +279,10 @@ impl OneToManyEndpoint {
     }
 
     /// Returns the addresses of the peer of an association.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the endpoint does not have the association.
     pub fn peer_addrs(&self, assoc_id: AssociationId) -> std::io::Result<Vec<SocketAddr>> {
         sys::sctp_getpaddrs_internal(self.as_fd(), assoc_id)
     }
@@ -283,17 +290,29 @@ impl OneToManyEndpoint {
     /// Returns the local addresses of an association.
     ///
     /// With the ID 0, returns the addresses that the endpoint is bound to.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the endpoint does not have the association.
     pub fn local_addrs(&self, assoc_id: AssociationId) -> std::io::Result<Vec<SocketAddr>> {
         sys::sctp_getladdrs_internal(self.as_fd(), assoc_id)
     }
 
     /// Returns the status of an association.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the endpoint does not have the association.
     pub fn status(&self, assoc_id: AssociationId) -> std::io::Result<ConnStatus> {
         sys::sctp_get_status_internal(self.as_fd(), assoc_id)
     }
 
     /// Returns the state of each path of an association. There is one path for each address of the
     /// peer.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the endpoint does not have the association.
     pub fn paths(&self, assoc_id: AssociationId) -> std::io::Result<Vec<crate::PeerAddress>> {
         self.peer_addrs(assoc_id)?
             .into_iter()

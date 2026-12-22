@@ -154,7 +154,7 @@ impl std::fmt::Debug for ReceivedData {
 /// ```
 /// use oxirush_sctp::SendOptions;
 ///
-/// // Stream 1. 60 is the payload protocol identifier of NGAP
+/// // Stream 1, and the payload protocol identifier 60, which is NGAP
 /// let options = SendOptions::new().stream(1).ppid(60);
 /// assert_eq!(options, SendOptions::default().ppid(60).stream(1));
 /// ```
@@ -271,7 +271,8 @@ pub struct InitParams {
     /// How many times the connection request (INIT) is sent again. Linux does it 8 times by default.
     pub max_attempts: u16,
 
-    /// The maximum time between two connection requests, in milliseconds.
+    /// The maximum time between two connection requests, in milliseconds. The first wait is
+    /// [`RtoInfo::initial`], 3 seconds by default.
     pub max_init_timeout: u16,
 }
 
@@ -364,7 +365,7 @@ pub struct AssociationStats {
     pub rtx_chunks: u64,
     /// The number of gap acknowledgement blocks received. They are a sign of loss or reordering.
     pub gap_count: u64,
-    /// The number of data chunks received out of sequence.
+    /// The number of data chunks dropped because their number was too far ahead.
     pub out_of_sequence_tsns: u64,
     /// The number of duplicate data chunks received.
     pub in_dup_chunks: u64,
@@ -552,7 +553,8 @@ pub struct PeerAddressChange {
     /// The new state of the path.
     pub state: PeerAddressState,
 
-    /// The error code of the kernel, or 0.
+    /// Why the kernel changed the state (`spc_error`). 0 is a reason too: the retransmission limit was
+    /// reached.
     pub error: i32,
 
     /// The ID of the association.
@@ -615,7 +617,7 @@ pub struct RemoteError {
     /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// The whole error cause, with its code and its length.
+    /// The content of the error cause, without its code and its length.
     pub data: Vec<u8>,
 }
 
@@ -668,7 +670,8 @@ pub struct AssociationChange {
     /// The ID of the association.
     pub assoc_id: AssociationId,
 
-    /// The error causes of the peer, if it aborted the association.
+    /// The error causes of the peer, if it aborted the association. Each has a header of 4 octets: its
+    /// code and its length.
     pub info: Vec<u8>,
 }
 
@@ -884,7 +887,7 @@ pub struct ConnStatus {
     /// The number of data chunks sent and not yet acknowledged.
     pub unacked_data: u16,
 
-    /// The number of data chunks that are missing: a later one has arrived.
+    /// The number of data chunks that have not arrived, although a later one has.
     pub pending_data: u16,
 
     /// The number of streams that the peer can send on.

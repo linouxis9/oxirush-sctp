@@ -2,73 +2,55 @@
 
 ## Unreleased
 
-Version 0.2.0 can lose messages. Update if you use one of these calls:
+Version 0.2.0 can lose messages in these calls. This is fixed:
 
 | Call | What 0.2.0 can lose |
-|------|------------------|
+|------|---------------------|
 | `ConnectedSocket::close` | The last messages that you sent, if the peer shut down first |
 | `recv_many`, `Reader::recv` of a driver | The last messages from the peer, if it then aborts |
 | `Socket::connect` | What the peer sent, if it ends the association at once |
-| `Writer::send` of a driver | A message for which it returned `Ok`, if the association ends meanwhile |
-| Dropping a `Writer` and its `Reader` | The last messages that you sent, if you have not read everything |
 
-With 0.2.0, `send`, `send_many`, `recv`, `recv_many` and `accept` can also wait for ever.
+A driver can still lose queued messages, if its association ends or if you drop
+it. End it with the new `Writer::close`, which fails if a message was lost.
 
 ### Added
 
-- `close` of a driver's `Writer` ends the association once the peer has received everything. It fails
-  if a message was lost. With 0.2.0, let the peer end the association: read until the `Reader` returns
-  `None`, then drop it.
+- `close` of a driver's `Writer` ends the association once every message has arrived at the peer.
 - `shutdown` of an endpoint's `Writer` ends one association, after the messages that you queued for it.
 
 ### Fixed
 
-Messages that were lost:
-
-- `close` returns when the peer has received everything. If the peer had shut down first, `close`
-  returned `Ok` at once, and the peer could miss the last messages. With 0.2.0, call
-  `shutdown(Write)` instead, and drop the socket once `status` fails.
-- `recv_many` and the `Reader` of a driver return the messages that came before an abort, then its
-  error. They returned the error first. With 0.2.0, call `recv_many` again after an error, until it
-  returns the error a second time. The `Reader` loses the messages.
-- `connect` succeeds if the peer ends the association at once, and `recv` returns what the peer sent.
-  `connect` failed with `ConnectionRefused` or `ConnectionReset`.
-- `send` of a driver's `Writer` returns `Closed` if the writer stops meanwhile. It could return `Ok`
-  for a message that was neither sent nor counted in `Overload::failed`.
-
 Calls that waited for ever, or for too long:
 
-- `send` returns `BrokenPipe` at once after `shutdown(Write)` or `shutdown(Both)`. With a full send
-  buffer it waited for the peer to read, and `shutdown(Both)` made it use CPU time. With 0.2.0, do
-  not call `shutdown` while a `send` waits, nor `send` after `shutdown`.
-- `send` returns `BrokenPipe` at once while the association shuts down. With a full send buffer it
-  waited for the peer.
-- `send` on an endpoint returns `BrokenPipe` when its association ends. If the send buffer was full,
-  it waited for ever, and so did the sends to other peers. With 0.2.0, send from one task and
-  subscribe to `Event::Association`, which avoids most of these cases.
-- `send` fails if the association ended before `accept` returned its socket. It waited for ever.
+- `send` returns `BrokenPipe` at once after `shutdown`, and while the association shuts down. With a
+  full send buffer it waited for the peer. It could also return the error 108 (`ESHUTDOWN`).
+- `send` on an endpoint returns `BrokenPipe` when its association ends. With a full send buffer it
+  waited for ever, and so did the sends to other peers.
+- `send` fails if the association ended before `accept` returned its socket.
 - `recv` returns `None` on a socket that `ConnectedSocket::try_from` made after this side had shut the
-  association down. It could wait for ever.
-- `shutdown` and `close` work on a socket that `peeloff` returned. The peer learned nothing of a
-  `shutdown`, and `close` always failed with `TimedOut`.
-- Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket. One of them
-  could wait for ever. With 0.2.0, use one task for each kind of call.
+  association down.
+- `shutdown` and `close` work on a socket that `peeloff` returned.
+- Several tasks can wait in `send`, `send_many`, `recv_many` or `accept` on one socket.
 - A loop of `recv` lets the other tasks of its thread run while messages arrive.
 
 Wrong results:
 
-- After an abort, or the loss of the peer, every task gets its error. With several tasks on one
-  socket, some could get `None` or `BrokenPipe`, as after a shutdown.
-- `send` returns `BrokenPipe` while the association shuts down. It could return the error 108
-  (`ESHUTDOWN`), and `recv` then returned that error, not `None`.
+- After an abort, or the loss of the peer, every task gets its error. Some could get `None` or
+  `BrokenPipe`.
+- `connect` succeeds if the peer ends the association at once. It failed.
 - `close` skips an unread message that is too long. It failed with `InvalidData`.
-- A driver compares `DriverConfig::ceiling` with the time that each message waited. It rounded the
-  time up to a power of two first, so 66 ms counted as more than 100 ms.
+- `send` of a driver's `Writer` fails once the `Reader` has returned the end of the association. It
+  returned `Ok` for messages that were then dropped.
+- `driver::spawn` panics on a runtime without timers. The driver accepted messages and sent none.
+- A driver compares `DriverConfig::ceiling` with the exact time that a message waited. It rounded the
+  time up first.
+- An accepted or peeled-off IPv4 socket has the DSCP of its parent before Linux 6.19 too.
 
 ### Changed
 
-- The crate needs Tokio 1.36.
-- `close` can take longer than before: it waits for the peer, up to its deadline.
+- The crate needs Tokio 1.36 and Linux 5.1. With Linux 5.0, an endpoint that subscribes to events gets
+  those of later associations only.
+- `close` can take longer than before: it waits for the peer, up to its timeout.
 - An endpoint, or a socket from `peeloff`, uses a second file descriptor once a `send` had to wait
   for room.
 - The texts of the errors have one form: what was expected, then what was found. Their kinds do not

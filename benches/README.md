@@ -15,7 +15,9 @@ module of the kernel (`sudo modprobe sctp`).
 ## Figures
 
 Measured on an AMD Ryzen 7 5700G (16 threads) with Linux 7.0 and Rust 1.98.1,
-on cores 2 and 3, at ea7c778 on 2026-10-18. Nothing else ran on the machine.
+on cores 2 and 3, on 2026-10-18. Nothing else ran on the machine. The crate was
+at revision ea7c778, before version 0.2.0: the later versions are not measured
+yet.
 
 ### One message at a time
 

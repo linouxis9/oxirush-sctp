@@ -1151,3 +1151,35 @@ async fn after_the_end_a_message_over_the_limit_is_reported() {
         assert_eq!(recv_all(0, &peer).await, (Vec::new(), end));
     }
 }
+
+/// Nothing describes an association that has ended, or that an endpoint does not have.
+#[tokio::test]
+async fn the_status_and_the_addresses_fail_after_the_end() {
+    fn kinds<A, B, C>(
+        status: std::io::Result<A>,
+        addresses: std::io::Result<B>,
+        paths: std::io::Result<C>,
+    ) -> [Option<std::io::ErrorKind>; 3] {
+        let kind = |error: std::io::Error| error.kind();
+        [
+            status.err().map(kind),
+            addresses.err().map(kind),
+            paths.err().map(kind),
+        ]
+    }
+    let invalid = [Some(std::io::ErrorKind::InvalidInput); 3];
+
+    let (client, peer) = pair().await;
+    drop(peer);
+    assert_eq!(recv_all(0, &client).await, (vec![], None));
+    let (status, addresses) = (client.status(), client.peer_addrs());
+    assert_eq!(kinds(status, addresses, client.paths()), invalid);
+
+    let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = socket.into_endpoint(1).unwrap();
+    let (status, addresses) = (endpoint.status(1000), endpoint.peer_addrs(1000));
+    assert_eq!(kinds(status, addresses, endpoint.paths(1000)), invalid);
+    let local = endpoint.local_addrs(1000).unwrap_err();
+    assert_eq!(local.kind(), std::io::ErrorKind::InvalidInput);
+}

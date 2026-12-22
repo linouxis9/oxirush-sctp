@@ -15,8 +15,8 @@ use std::task::{Context, Poll};
 /// [`Listener::accept`][crate::Listener::accept] or
 /// [`OneToManyEndpoint::peeloff`][crate::OneToManyEndpoint::peeloff].
 ///
-/// All the methods take `&self`: share the socket in an `Arc` to send from one task and receive in
-/// another.
+/// Share the socket in an `Arc` to send from one task and receive in another. `close` and `abort` take
+/// the socket itself: get it back with `Arc::into_inner` when the other tasks have ended.
 ///
 /// If you drop the socket, Linux closes the association in the background. If you have not read
 /// everything, it aborts the association, and messages that you sent can be lost. Use
@@ -94,6 +94,8 @@ impl ConnectedSocket {
 
     /// Shuts the association down.
     ///
+    /// `how` is a [`std::net::Shutdown`]:
+    ///
     /// | `how` | Effect |
     /// |-------|--------|
     /// | `Write` | What you sent is delivered. [`recv`][Self::recv] returns the last messages of the peer, then `None` |
@@ -122,6 +124,11 @@ impl ConnectedSocket {
     }
 
     /// Returns the addresses of the peer.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the association has ended. Keep the address that
+    /// [`accept`][crate::Listener::accept] returned if you need it later.
     pub fn peer_addrs(&self) -> std::io::Result<Vec<SocketAddr>> {
         sys::sctp_getpaddrs_internal(self.as_fd(), 0)
     }
@@ -132,6 +139,10 @@ impl ConnectedSocket {
     }
 
     /// Returns the status of the association, such as its state and its number of streams.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the association has ended.
     ///
     /// # Examples
     ///
@@ -158,6 +169,10 @@ impl ConnectedSocket {
     }
 
     /// Returns the state of each path to the peer. There is one path for each address of the peer.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`: the association has ended.
     pub fn paths(&self) -> std::io::Result<Vec<PeerAddress>> {
         self.peer_addrs()?
             .into_iter()
@@ -344,8 +359,10 @@ impl ConnectedSocket {
 
     /// Closes the association without losing a message.
     ///
-    /// It waits until the peer has received everything, for `deadline` at most. It returns the messages
-    /// of the peer that you had not read. A message longer than
+    /// It waits until every message has arrived at the host of the peer, for `timeout` at most. The peer
+    /// may not have read them yet.
+    ///
+    /// It returns the messages of the peer that you had not read. A message longer than
     /// [`max_message_size`][crate::SocketOptions::set_max_message_size] is left out.
     ///
     /// # Errors
@@ -353,8 +370,9 @@ impl ConnectedSocket {
     /// After an error, the peer may not have received everything, and the messages that you had not
     /// read are lost.
     ///
-    /// - `TimedOut`: the peer has not received everything before the deadline, or it no longer answers.
+    /// - `TimedOut`: the association did not end within `timeout`, or the peer no longer answers.
     /// - `ConnectionReset`: the peer aborted the association.
+    /// - `ConnectionAborted`: Linux aborted the association, because the peer broke the protocol.
     ///
     /// # Panics
     ///
@@ -382,11 +400,11 @@ impl ConnectedSocket {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn close(self, deadline: std::time::Duration) -> std::io::Result<Vec<ReceivedData>> {
+    pub async fn close(self, timeout: std::time::Duration) -> std::io::Result<Vec<ReceivedData>> {
         // It fails for an association that has ended: `recv` says how
         let _ = self.core.shutdown(std::net::Shutdown::Write);
         let mut unread = Vec::new();
-        let closed = tokio::time::timeout(deadline, async {
+        let closed = tokio::time::timeout(timeout, async {
             loop {
                 match self.core.recv().await {
                     // The peer has sent everything, but may not have received everything
@@ -404,7 +422,7 @@ impl ConnectedSocket {
             Ok(result) => result.map(|()| unread),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "the association did not end before the deadline",
+                "the association did not end within the timeout",
             )),
         }
     }

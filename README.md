@@ -21,7 +21,7 @@ use oxirush_sctp::{NotificationOrData, SendOptions, Socket, SocketToAssociation}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Stream 1. 60 is the payload protocol identifier of NGAP
+    // Stream 1, and the payload protocol identifier 60, which is NGAP
     let options = SendOptions::new().stream(1).ppid(60);
 
     let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
@@ -60,8 +60,15 @@ oxirush-sctp = "0.2"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
-The crate needs Linux 5.0 (5.5 for `Event::SendFailure`), Rust 1.88 and Tokio
-1.36, or later. It has no Cargo feature.
+The crate needs Linux 5.1 (5.5 for `Event::SendFailure`), Rust 1.88 and Tokio
+1.36, or later.
+
+`Writer::close` and `Writer::shutdown` of the driver are not in version 0.2.0.
+Until the next version, take the crate from this repository:
+
+```toml
+oxirush-sctp = { git = "https://github.com/linouxis9/oxirush-sctp" }
+```
 
 The protocol runs in the kernel. If `Socket::new_v4` fails with "Protocol not
 supported", load it with `sudo modprobe sctp`.
@@ -81,11 +88,14 @@ supported", load it with `sudo modprobe sctp`.
   them at once.
 - A client that is not bound offers every address of the host to its peer.
   Call `bind` first to offer one address only.
-- If a message is longer than the receive buffer of the peer, it can take
-  seconds, or never arrive. Call `options().set_recv_buffer_size` on the
-  receiver.
+- The default receive buffer is about 200 KB. When it is full, the sender can
+  stop for several seconds, and a message longer than the buffer may never
+  arrive. Call `options().set_recv_buffer_size` on the receiver.
 - If you drop a socket before you have read everything, messages that you sent
   can be lost. Call `close` to close without loss.
+- A peer that disappears is noticed after 5 to 11 minutes. To notice it earlier,
+  call `set_init_params`, `set_association_params` and `set_rto_info` of
+  `options()`.
 
 ## An NGAP association
 
@@ -98,7 +108,9 @@ If messages come faster than the socket can send them, `send` fails with
 
 ```rust
 use oxirush_sctp::driver::{self, DriverConfig};
-use oxirush_sctp::{InitParams, NotificationOrData, SendOptions, Socket, SocketToAssociation};
+use oxirush_sctp::{
+    ConnState, InitParams, NotificationOrData, SendOptions, Socket, SocketToAssociation,
+};
 use std::time::Duration;
 
 #[tokio::main(flavor = "current_thread")]
@@ -119,7 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gnb = gnb.connect(listener.local_addr()?).await?;
     let (amf, _) = listener.accept().await?;
     let status = amf.status()?;
-    assert_eq!((format!("{:?}", status.state), status.outstreams), ("Established".into(), 4));
+    assert_eq!((status.state, status.outstreams), (ConnState::Established, 4));
 
     // Each side gets a writer and a reader
     let (gnb_writer, mut gnb_reader) = driver::spawn(gnb, DriverConfig::default())?;
@@ -149,7 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(&message.payload[..], b"NG SETUP RESPONSE");
     }
 
-    // The end, once the AMF has received everything
+    // The end, once every message has arrived at the AMF
     gnb_writer.close(Duration::from_secs(5)).await?;
     assert!(amf_reader.recv().await.is_none());
     Ok(())
@@ -212,8 +224,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## The end of an association
 
 `recv` returns `None` when the association was shut down, and an error when it
-was aborted or lost. This loop ends with the association:
-`while let Some(received) = association.recv().await? { ... }`.
+was aborted or lost. `InvalidData` is not an end: a message was longer than
+4 MiB, and the next call returns the next one.
 
 ```rust
 use oxirush_sctp::{ConnectedSocket, Listener, Socket, SocketToAssociation};
@@ -252,15 +264,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The [documentation](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/#the-end-of-an-association) lists every case.
 
-`association.close(deadline)` closes without loss. It waits until the peer has
-received everything, and returns the messages that you had not read.
+`association.close(timeout)` closes without loss. It waits until every message
+has arrived at the host of the peer, which may not have read them yet. It
+returns the messages that you had not read.
 
 ## Multihoming
 
-An association can use several addresses of each side. If a path fails, SCTP
-uses another one. `bindx` binds several local addresses, and `connectx` takes
-several addresses of the peer. All the addresses of one side have the same
-port.
+An association can use several addresses of each side. Each address of the peer
+is a *path*. If a path fails, SCTP uses another one. `bindx` binds several local
+addresses, and `connectx` takes several addresses of the peer. All the addresses
+of one side have the same port.
 
 ```rust
 use oxirush_sctp::{BindxFlags, Socket, SocketToAssociation};
@@ -284,7 +297,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addresses: [SocketAddr; 2] = ["127.0.0.1:0".parse()?, "127.0.0.3:0".parse()?];
     client.bindx(&addresses, BindxFlags::Add)?;
     let client = client.connectx(&server_addresses).await?;
-    let id = client.status()?.assoc_id;
     let (accepted, _) = listener.accept().await?;
 
     let (one, two, three): (IpAddr, IpAddr, IpAddr) =
@@ -294,12 +306,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(ips(&accepted.peer_addrs()?), [one, three]);
     assert_eq!(client.status()?.peer_primary.address.ip(), one);
 
-    // Send a heartbeat on each path every second. The default is every 30 seconds
+    // Send a heartbeat on each path every second. The default is every 30 seconds.
+    // The first argument is the ID of the association, which this socket ignores
     for address in client.peer_addrs()? {
-        let mut path = client.options().peer_address_params(id, address)?;
+        let mut path = client.options().peer_address_params(0, address)?;
         path.heartbeat_interval = Duration::from_secs(1);
         client.options().set_peer_address_params(path)?;
-        let path = client.options().peer_address_params(id, address)?;
+        let path = client.options().peer_address_params(0, address)?;
         assert_eq!((path.heartbeat_interval, path.path_max_retrans), (Duration::from_secs(1), 5));
     }
     Ok(())
@@ -309,7 +322,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Options and status
 
 ```rust
-use oxirush_sctp::{InitParams, Socket, SocketToAssociation};
+use oxirush_sctp::{ConnState, InitParams, Socket, SocketToAssociation};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -327,7 +340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (association, _) = listener.accept().await?;
 
     let status = association.status()?;
-    assert_eq!(format!("{:?}", status.state), "Established");
+    assert_eq!(status.state, ConnState::Established);
     assert_eq!((status.outstreams, status.instreams), (4, 4));
     let options = association.options();
     assert!(options.nodelay()?);
@@ -424,42 +437,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   peer can block the others. The kernel settings `net.sctp.rcvbuf_policy=1` and
   `net.sctp.sndbuf_policy=1` give each association its own space. Set them
   before creating the socket.
-- An endpoint that sends to many associations is slower: a message takes 34 µs
-  of CPU with 100 associations, and 11 µs with one.
-  `net.sctp.sndbuf_policy=1` avoids this too.
+- An endpoint that sends to many associations needs more CPU time for each
+  message. `net.sctp.sndbuf_policy=1` avoids this too.
 
 ## Performance
 
-On an AMD Ryzen 7 5700G with Linux 7.0 and Rust 1.98.1, over the loopback
-interface, at ea7c778 on 2026-10-18:
+The kernel takes most of the time of a message. For small messages, use
+`send_many` and `recv_many`, or the
+[driver](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/driver/): they need
+fewer system calls and fewer packets.
 
-| | `send` and `recv` | `send_many` and `recv_many` |
-|---|---|---|
-| Messages of 200 octets, one at a time, on one thread | 8.0 µs | |
-| Messages of 64 KiB, one at a time, on one thread | 35 µs | |
-| Messages of 200 octets, one association, two threads | 163,000 a second, 11 µs each | 377,000 a second, 4.2 µs each |
-| Messages of 200 octets, 1,000 connected sockets to one endpoint | 185,000 a second, 10 µs each | 349,000 a second, 4.5 µs each |
-| Messages of 200 octets, one endpoint to 100 associations (see [Limits](#limits)) | 54,000 a second, 34 µs each | 56,000 a second, 33 µs each |
-
-The time of a message is the CPU time of the process, with the work of the
-kernel. The [driver](https://docs.rs/oxirush-sctp/latest/oxirush_sctp/driver/)
-is about as fast as `send_many`. [`benches/`](benches/README.md) has all the
-figures and the commands.
-
-### Against other implementations
-
-The same machine and the same build, against a C program and four crates:
-tokio-sctp 0.2.0, async-sctp 1.0.0, lksctp 0.1.0 and sctp-rs 0.3.1. A ratio
-below 1 means that the other implementation is faster. "About the same" means
-within 10 %.
-
-| Loop, 200 octets | This crate | Other / this crate |
-|---|---|---|
-| Ping-pong | 7,999 ns | C and the four crates: about the same |
-| One association, two threads | 7,118 ns | C and the four crates: about the same |
-| The same, 64 messages a call (`send_many`, `recv_many`) | 2,713 ns | C with `sendmmsg` and `recvmmsg`: 0.84x |
-
-The kernel takes most of the time. To run the comparison:
+[`benches/`](benches/README.md) measures this crate, a C program and four other
+crates:
 
 ```sh
 CPUS=2,3 ROUNDS=3 benches/compare.sh
