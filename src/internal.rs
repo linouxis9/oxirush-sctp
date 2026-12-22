@@ -343,19 +343,26 @@ impl SocketCore {
     fn accepted(&self, fd: OwnedFd) -> std::io::Result<Self> {
         let mut accepted = Self::from_association(fd)?;
         accepted.hears = Mutex::new(*lock(&self.hears));
-        accepted.inherit(self);
+        accepted.inherit(self)?;
         Ok(accepted)
     }
 
     // The settings of `parent`, which accepted this association or had it. Linux has given it
-    // the subscriptions of `parent`.
-    fn inherit(&self, parent: &Self) {
+    // the subscriptions of `parent`, but not its DSCP over IPv4 before Linux 6.19.
+    fn inherit(&self, parent: &Self) -> std::io::Result<()> {
+        // Safety: every value is a valid `c_int`.
+        let class: libc::c_int =
+            unsafe { sys::getsockopt(parent.as_fd(), libc::IPPROTO_IP, libc::IP_TOS, 0)? };
+        if class != 0 {
+            sys::setsockopt(self.as_fd(), libc::IPPROTO_IP, libc::IP_TOS, &class)?;
+        }
         self.set_max_message_size(parent.max_message_size());
         let quiet = parent.quiet_changes.load(Ordering::Acquire);
         self.quiet_changes.store(quiet, Ordering::Release);
         let quiet = parent.quiet_shutdowns.load(Ordering::Acquire);
         self.quiet_shutdowns.store(quiet, Ordering::Release);
         self.came_up();
+        Ok(())
     }
 
     // The association of a one-to-one socket is up.
@@ -393,7 +400,7 @@ impl SocketCore {
         let mut peeled = Self::from_association(peeled)?;
         peeled.tells_shutdown = false;
         peeled.hears = Mutex::new(*hears);
-        peeled.inherit(self);
+        peeled.inherit(self)?;
         drop(hears);
         if peeled.hear_of_the_end()? && peeled.association_is_gone() {
             // Its end came before the subscription: `recv` does not wait for it
