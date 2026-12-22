@@ -41,6 +41,8 @@ Wrong results:
 - After an abort, or the loss of the peer, every task gets its error. Some could get `None` or
   `BrokenPipe`.
 - `connect` succeeds if the peer ends the association at once. It failed.
+- `close` fails with `ConnectionReset` if the peer starts again while it waits. It returned `Ok`, and
+  the last messages were lost.
 - `close` skips an unread message that is too long. It failed with `InvalidData`.
 - `peeloff` leaves the association as it is if the process has too many open files. The association
   ended.

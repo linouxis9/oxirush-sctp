@@ -9,6 +9,7 @@ use oxirush_sctp::*;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 /// The longest wait of a test, whatever the load of the machine.
@@ -1050,20 +1051,25 @@ async fn close_times_out_when_the_peer_has_no_room() {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
+/// A socket peeled off from an endpoint, and its peer.
+async fn peeled_pair() -> (ConnectedSocket, ConnectedSocket) {
+    let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = socket.into_endpoint(1).unwrap();
+    let peer = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    let peer = peer.connect(endpoint.local_addr().unwrap()).await.unwrap();
+    peer.send(b"hello", SendOptions::new()).await.unwrap();
+    let NotificationOrData::Data(hello) = endpoint.recv().await.unwrap() else {
+        panic!("not the message of the peer")
+    };
+    (endpoint.peeloff(hello.assoc_id).unwrap(), peer)
+}
+
 /// A socket peeled off from an endpoint shuts down and closes as any other.
 #[tokio::test]
 async fn a_peeled_off_socket_shuts_down_and_closes() {
     for close in [false, true] {
-        let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let endpoint = socket.into_endpoint(1).unwrap();
-        let peer = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
-        let peer = peer.connect(endpoint.local_addr().unwrap()).await.unwrap();
-        peer.send(b"hello", SendOptions::new()).await.unwrap();
-        let NotificationOrData::Data(hello) = endpoint.recv().await.unwrap() else {
-            panic!("not the message of the peer")
-        };
-        let peeled = endpoint.peeloff(hello.assoc_id).unwrap();
+        let (peeled, peer) = peeled_pair().await;
         peeled.send(b"bye", SendOptions::new()).await.unwrap();
         if close {
             assert_eq!(peeled.close(WAIT).await.unwrap(), []);
@@ -1075,6 +1081,89 @@ async fn a_peeled_off_socket_shuts_down_and_closes() {
         }
         assert_eq!(recv_all(0, &peer).await, (vec![b"bye".to_vec()], None));
     }
+}
+
+/// Drops each packet for `socket` that begins with an ABORT. A peer whose host stops at once sends
+/// none.
+fn lose_aborts(socket: &ConnectedSocket) {
+    let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let mut program = [
+        step(0x30, 0, 0, 0), // load the first octet, the type of the first chunk
+        step(0x15, 0, 1, 6), // skip one step if it is not an ABORT
+        step(0x06, 0, 0, 0), // drop
+        step(0x06, 0, 0, u32::MAX),
+    ];
+    let filter = libc::sock_fprog {
+        len: program.len() as _,
+        filter: program.as_mut_ptr(),
+    };
+    // Safety: `filter` and its program live until the call returns, which copies them.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            (&raw const filter).cast(),
+            size_of_val(&filter) as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// The peer at `from` starts again after `abort`: it connects to `to` from the same port.
+async fn start_again(from: std::net::SocketAddr, to: std::net::SocketAddr) -> ConnectedSocket {
+    let peer = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    peer.bind(from).unwrap();
+    peer.connect(to).await.unwrap()
+}
+
+/// A peer that starts again while `close` waits has lost what it had not acknowledged: Linux
+/// throws it away, and shuts the association down in order.
+#[tokio::test]
+async fn close_fails_when_the_peer_restarts_meanwhile() {
+    for (peeled, driven) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("peeled off {peeled}, driven {driven}");
+        let (socket, peer) = if peeled {
+            peeled_pair().await
+        } else {
+            pair().await
+        };
+        let (here, there) = (socket.local_addr().unwrap(), peer.local_addr().unwrap());
+        lose_aborts(&socket);
+        abort(peer);
+        for _ in 0..20 {
+            socket.send(b"lost", SendOptions::new()).await.unwrap();
+        }
+        let mut closed: std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>>>> = if driven {
+            let (writer, _) = driver::spawn(socket, driver::DriverConfig::default()).unwrap();
+            Box::pin(writer.close(WAIT))
+        } else {
+            Box::pin(async { socket.close(WAIT).await.map(|_| ()) })
+        };
+        let waits = std::future::poll_fn(|cx| Poll::Ready(closed.as_mut().poll(cx).is_pending()));
+        assert!(waits.await, "{case}");
+        let _peer = start_again(there, here).await;
+        let error = closed.await.expect_err(&case);
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{case}");
+    }
+}
+
+/// A peer that started again before `close` is no error of it: the messages since then arrive,
+/// and so do those that the peer sent.
+#[tokio::test]
+async fn close_delivers_after_a_restart_of_the_peer() {
+    let (socket, peer) = pair().await;
+    let (here, there) = (socket.local_addr().unwrap(), peer.local_addr().unwrap());
+    lose_aborts(&socket);
+    abort(peer);
+    let peer = start_again(there, here).await;
+    peer.send(b"again", SendOptions::new()).await.unwrap();
+    socket.send(b"bye", SendOptions::new()).await.unwrap();
+    arrived(&peer).await;
+    let unread = socket.close(WAIT).await.unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].payload, b"again");
+    assert_eq!(recv_all(0, &peer).await, (vec![b"bye".to_vec()], None));
 }
 
 /// `close` of an association that the peer aborted is the error of the abort, which `recv`
@@ -1091,20 +1180,7 @@ async fn closing_or_aborting_an_association_that_the_peer_aborted() {
         .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ECONNRESET), "{error}");
 
-    let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let endpoint = socket.into_endpoint(1).unwrap();
-    let client = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
-    let client = client
-        .connect(endpoint.local_addr().unwrap())
-        .await
-        .unwrap();
-    client.send(b"hello", SendOptions::new()).await.unwrap();
-    let received = tokio::time::timeout(Duration::from_secs(2), endpoint.recv()).await;
-    let NotificationOrData::Data(message) = received.expect("the message comes").unwrap() else {
-        panic!("not the message of the client")
-    };
-    let peeled = endpoint.peeloff(message.assoc_id).unwrap();
+    let (peeled, client) = peeled_pair().await;
     client.abort(b"").unwrap();
     assert_eq!(error_number(recv(&peeled).await), Some(libc::ECONNRESET));
     let error = peeled.abort(b"too late").unwrap_err();

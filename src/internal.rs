@@ -66,6 +66,8 @@ pub(crate) struct SocketCore {
     // association once, to the call that happens to be there, or not at all: each call records
     // it here, and repeats it.
     ends: Ends,
+    // A `close` waits for the end of the association. See `end_of`.
+    closes: AtomicBool,
     // Whether the crate has subscribed to its own events (`own_events`). `recv` of a socket of
     // one association, and the sends of an endpoint that wait, learn of the end of an
     // association through them.
@@ -228,6 +230,7 @@ impl SocketCore {
             has_pending: AtomicBool::new(false),
             max_message_size: AtomicUsize::new(DEFAULT_MAX_MESSAGE_SIZE),
             ends: Ends::default(),
+            closes: AtomicBool::new(false),
             hears: Mutex::new(false),
             quiet_changes: AtomicBool::new(true),
             quiet_shutdowns: AtomicBool::new(true),
@@ -886,7 +889,7 @@ impl SocketCore {
         match &received {
             Ok(Some(NotificationOrData::Notification(notification))) => {
                 let quiet = self.quiet(notification);
-                match End::of_notification(notification) {
+                match self.end_of(notification) {
                     Some(end) if self.style == SocketToAssociation::OneToOne => {
                         self.settle(|| end);
                     }
@@ -914,6 +917,42 @@ impl SocketCore {
             }
         }
         Some(self.or_the_end(received))
+    }
+
+    // The end that `notification` tells. When the peer restarts, Linux throws away the messages
+    // that the peer had not acknowledged, and the association goes on: `close`, which returns
+    // `Ok` when the peer has them all, fails then.
+    fn end_of(&self, notification: &Notification) -> Option<End> {
+        match notification {
+            Notification::AssociationChange(change)
+                if change.state == AssocChangeState::Restart
+                    && self.closes.load(Ordering::Acquire) =>
+            {
+                Some(End::Error(libc::ECONNRESET))
+            }
+            _ => End::of_notification(notification),
+        }
+    }
+
+    // `close` begins: a restart of the peer that a call reads from now on ends the association.
+    pub(crate) fn closes(&self) {
+        self.closes.store(true, Ordering::Release);
+    }
+
+    // What the socket holds, before `close` begins. Not more than 64 batches: the peer may go on
+    // sending.
+    pub(crate) fn unread(&self) -> Vec<NotificationOrData> {
+        let mut unread = Vec::new();
+        for _ in 0..64 {
+            match self.try_recv_many(&mut unread, usize::MAX) {
+                Ok(1..) => {}
+                // A message over the limit, which was discarded
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+                // The next call says the end again
+                Ok(0) | Err(_) => break,
+            }
+        }
+        unread
     }
 
     // The end once it is known, for `received` of a kernel that holds nothing more.
@@ -954,11 +993,11 @@ impl SocketCore {
                 .is_err_and(|status| status.raw_os_error() == Some(libc::EINVAL))
     }
 
-    // Waits until the association is gone. Its error if it was aborted or lost, whatever
-    // `recv` has returned: the peer may lack messages that this side sent.
+    // Waits until the association is gone. Its error if it was aborted or lost, or if the peer
+    // restarted, whatever `recv` has returned: the peer may lack messages that this side sent.
     pub(crate) async fn wait_until_gone(&self) -> std::io::Result<()> {
         // Linux tells a socket that both sides have shut down nothing more
-        while !self.association_is_gone() {
+        while !self.association_is_gone() && self.ends.association_error().is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let mut receiving = lock(&self.receiving);
@@ -988,7 +1027,7 @@ impl SocketCore {
             let received = self.read(&mut receiving.partial);
             match &received {
                 Ok(Some(NotificationOrData::Notification(notification))) => {
-                    let end = End::of_notification(notification);
+                    let end = self.end_of(notification);
                     if !self.quiet(notification) {
                         self.leave_pending(receiving, received);
                     }

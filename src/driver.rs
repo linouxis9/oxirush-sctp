@@ -517,7 +517,7 @@ impl Writer<ConnectedSocket> {
     ///
     /// - `TimedOut`: the association did not end within `timeout`, or the peer no longer answers. What is
     ///   still queued is dropped.
-    /// - `ConnectionReset`: the peer aborted the association.
+    /// - `ConnectionReset`: the peer aborted the association, or started again while this waited.
     /// - `ConnectionAborted`: Linux aborted the association, because the peer broke the protocol.
     /// - `BrokenPipe`: the peer shut the association down, and queued messages were dropped.
     /// - `InvalidInput`: a message was dropped earlier, because the association does not have its stream,
@@ -551,6 +551,7 @@ impl Writer<ConnectedSocket> {
     /// # }
     /// ```
     pub async fn close(mut self, timeout: Duration) -> std::io::Result<()> {
+        self.socket.options().core.closes();
         let kind = std::io::ErrorKind::BrokenPipe;
         self.shared.close((kind, "the writer was closed".into()));
         // At most 136 years, which `Instant` can hold

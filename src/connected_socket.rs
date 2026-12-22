@@ -371,7 +371,7 @@ impl ConnectedSocket {
     /// read are lost.
     ///
     /// - `TimedOut`: the association did not end within `timeout`, or the peer no longer answers.
-    /// - `ConnectionReset`: the peer aborted the association.
+    /// - `ConnectionReset`: the peer aborted the association, or started again while this waited.
     /// - `ConnectionAborted`: Linux aborted the association, because the peer broke the protocol.
     ///
     /// # Panics
@@ -401,16 +401,16 @@ impl ConnectedSocket {
     /// # }
     /// ```
     pub async fn close(self, timeout: std::time::Duration) -> std::io::Result<Vec<ReceivedData>> {
-        // It fails for an association that has ended: `recv` says how
+        let mut unread = self.core.unread();
+        self.core.closes();
+        // It fails for an association that has ended: `recv_many` says how
         let _ = self.core.shutdown(std::net::Shutdown::Write);
-        let mut unread = Vec::new();
         let closed = tokio::time::timeout(timeout, async {
             loop {
-                match self.core.recv().await {
+                match self.core.recv_many(&mut unread, usize::MAX).await {
                     // The peer has sent everything, but may not have received everything
-                    Ok(None) => return self.core.wait_until_gone().await,
-                    Ok(Some(NotificationOrData::Data(message))) => unread.push(message),
-                    Ok(Some(_)) => {}
+                    Ok(0) => return self.core.wait_until_gone().await,
+                    Ok(_) => {}
                     // A message over the limit, which was discarded
                     Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
                     Err(error) => return Err(error),
@@ -419,7 +419,13 @@ impl ConnectedSocket {
         })
         .await;
         match closed {
-            Ok(result) => result.map(|()| unread),
+            Ok(result) => result.map(|()| {
+                let data = |one| match one {
+                    NotificationOrData::Data(message) => Some(message),
+                    NotificationOrData::Notification(_) => None,
+                };
+                unread.into_iter().filter_map(data).collect()
+            }),
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "the association did not end within the timeout",

@@ -100,6 +100,10 @@
 //! `Shutdown` is `std::net::Shutdown` here. An `InvalidData` error of `recv` is not an end: a message
 //! was too long, and the next call returns the next one.
 //!
+//! If the program or the host of the peer starts again and connects from the same port, the association
+//! goes on. The messages that the peer had not received are lost, and `send` returns no error.
+//! Subscribe to [`Event::Association`] to learn of it.
+//!
 //! After the end, `status`, `peer_addrs` and `paths` fail with `InvalidInput`. Keep the address that
 //! `accept` returned if you need it later.
 //!
