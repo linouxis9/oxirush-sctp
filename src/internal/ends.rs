@@ -23,8 +23,8 @@ impl End {
         .then_some(Self::Error(error))
     }
 
-    /// The end that `notification` tells. The one of an abort by the peer has its ABORT chunk;
-    /// another association that is not shut down was lost.
+    /// The end that `notification` tells. The one of an abort by the peer has the
+    /// causes of the abort. Without any, the association is taken as lost.
     pub(super) fn of_notification(notification: &Notification) -> Option<Self> {
         let Notification::AssociationChange(change) = notification else {
             return None;
@@ -166,9 +166,9 @@ mod tests {
         }
     }
 
-    /// Linux puts the ABORT chunk of the peer in the notification of its abort.
+    /// Linux puts the causes of the peer's abort in the notification of it.
     #[test]
-    fn the_notification_of_an_abort_has_its_chunk() {
+    fn the_notification_of_an_abort_has_its_causes() {
         let change = |state, info: &[u8]| {
             Notification::AssociationChange(crate::AssociationChange {
                 state,
@@ -181,7 +181,7 @@ mod tests {
         };
         let lost = AssocChangeState::CommLost;
         for (state, info, end) in [
-            (lost, &[6, 0, 0, 4][..], Some(End::Error(libc::ECONNRESET))),
+            (lost, &[0, 12, 0, 4][..], Some(End::Error(libc::ECONNRESET))),
             (lost, &[], Some(End::Error(libc::ETIMEDOUT))),
             (AssocChangeState::ShutdownComplete, &[], Some(End::ShutDown)),
             (AssocChangeState::CommUp, &[], None),

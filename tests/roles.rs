@@ -391,3 +391,20 @@ async fn a_peer_that_aborts_in_the_middle_of_a_message_leaves_the_others_alone()
         }
     }
 }
+
+/// A backlog of 0 would accept no association: the error says what was expected.
+#[tokio::test]
+async fn a_backlog_of_0_is_refused() {
+    let socket = |style| {
+        let socket = Socket::new_v4(style).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket
+    };
+    let listener = socket(SocketToAssociation::OneToOne).listen(0).map(drop);
+    let endpoint = socket(SocketToAssociation::OneToMany).into_endpoint(0);
+    for error in [listener.unwrap_err(), endpoint.map(drop).unwrap_err()] {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let text = "invalid backlog: expected at least 1, found 0";
+        assert_eq!(error.to_string(), text);
+    }
+}

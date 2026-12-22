@@ -300,7 +300,7 @@ async fn the_limit_of_an_endpoint_by_default() {
     assert_eq!(endpoint.options().max_message_size(), 4 << 20);
 }
 
-/// Each role prints its local address and its descriptor.
+/// Each role prints its local address and its descriptor, and its options the descriptor.
 #[tokio::test]
 async fn each_role_prints_its_address_and_descriptor() {
     let printed = |printed: String, role: &str, local: std::net::SocketAddr, fd: i32| {
@@ -315,6 +315,8 @@ async fn each_role_prints_its_address_and_descriptor() {
     let endpoint = socket.into_endpoint(1).unwrap();
     let fd = endpoint.as_raw_fd();
     printed(format!("{endpoint:?}"), "OneToManyEndpoint", local, fd);
+    let options = format!("{:?}", endpoint.options());
+    assert_eq!(options, format!("SocketOptions {{ fd: {fd} }}"));
     let socket = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let listener = socket.listen(1).unwrap();

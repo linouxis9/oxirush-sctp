@@ -72,6 +72,12 @@ pub(crate) fn sctp_socket_internal(
 }
 
 pub(crate) fn sctp_listen_internal(fd: BorrowedFd<'_>, backlog: i32) -> std::io::Result<()> {
+    if backlog == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid backlog: expected at least 1, found 0",
+        ));
+    }
     // Safety: listen only uses the borrowed, live descriptor.
     let result = unsafe { libc::listen(fd.as_raw_fd(), backlog) };
     if result < 0 {

@@ -5,7 +5,10 @@ pub(crate) struct Octets<'a>(pub(crate) &'a [u8]);
 
 impl std::fmt::Debug for Octets<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} octets ", self.0.len())?;
+        write!(f, "{} octets", self.0.len())?;
+        if !self.0.is_empty() {
+            f.write_str(" ")?;
+        }
         for octet in self.0 {
             write!(f, "{octet:02x}")?;
         }
@@ -951,11 +954,11 @@ mod tests {
         let remote = RemoteError {
             cause: 2,
             assoc_id: 7,
-            data: vec![0, 2],
+            data: Vec::new(),
         };
         assert_eq!(
             format!("{remote:?}"),
-            "RemoteError { cause: 2, assoc_id: 7, data: 2 octets 0002 }"
+            "RemoteError { cause: 2, assoc_id: 7, data: 0 octets }"
         );
         let change = AssociationChange {
             state: AssocChangeState::CommLost,

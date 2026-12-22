@@ -12,7 +12,7 @@ use crate::{
 };
 use os_socketaddr::OsSocketAddr;
 use std::net::SocketAddr;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
 /// The options of a socket.
 ///
@@ -40,9 +40,17 @@ use std::os::fd::{AsFd, BorrowedFd};
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct SocketOptions<'a> {
     pub(crate) core: &'a SocketCore,
+}
+
+impl std::fmt::Debug for SocketOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocketOptions")
+            .field("fd", &self.fd().as_raw_fd())
+            .finish()
+    }
 }
 
 impl SocketOptions<'_> {
