@@ -341,6 +341,18 @@ async fn a_batch_of_0_messages_is_refused() {
     let _ = driver::spawn(client, config);
 }
 
+/// Linux takes 1024 messages a call at most: a larger batch is one of that size.
+#[tokio::test]
+async fn a_batch_can_be_of_any_size() {
+    let (client, server) = pair().await;
+    let mut config = never_overloaded();
+    config.batch = usize::MAX;
+    let (writer, _) = driver::spawn(client, config).unwrap();
+    let (_, mut reader) = driver::spawn(server, config).unwrap();
+    writer.send(vec![1], SendOptions::new()).await.unwrap();
+    assert_eq!(next_payload(&mut reader).await, [1]);
+}
+
 /// A writer whose task went with its runtime accepts nothing more, and counts what was queued as
 /// failed, also what the task had taken from the queue.
 #[test]

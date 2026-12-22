@@ -805,6 +805,8 @@ impl SocketCore {
         messages: &[impl Outgoing],
     ) -> std::io::Result<usize> {
         let _sending = lock(&self.sending);
+        // `sendmmsg` takes no more, and the last one that it takes must go without `MSG_MORE`
+        let messages = &messages[..messages.len().min(1024)];
         self.noted(FLAGS.with_borrow_mut(|flags| Self::send_flagged(fd, messages, flags)))
     }
 

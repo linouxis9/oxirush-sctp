@@ -607,3 +607,18 @@ async fn recv_many_waits_again_after_the_messages_that_it_had() {
         "recv_many was polled {polls} times with nothing to read"
     );
 }
+
+/// A call sends 1024 messages at most, and holds back none of them for those that it leaves.
+#[tokio::test]
+async fn a_batch_over_the_limit_of_linux_arrives() {
+    let (client, server) = pair().await;
+    client.options().set_send_buffer_size(4 << 20).unwrap();
+    let payloads: Vec<_> = (0..1100).map(|index| payload(index, 20)).collect();
+    let messages: Vec<_> = (payloads.iter())
+        .map(|payload| (&payload[..], SendOptions::new()))
+        .collect();
+    let sent = client.send_many(&messages).await.unwrap();
+    assert!((1..=1024).contains(&sent), "{sent}");
+    let (messages, _) = received(&server, sent).await;
+    assert_eq!(messages[sent - 1].payload, payloads[sent - 1]);
+}

@@ -139,7 +139,8 @@ mod sealed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DriverConfig {
-    /// The maximum number of messages in one system call. The default is 64.
+    /// The maximum number of messages in one system call. The default is 64, and Linux takes 1024 at
+    /// most.
     pub batch: usize,
     /// The maximum number of messages that one association sends in its turn. The default is 16.
     pub per_association: usize,
@@ -948,6 +949,9 @@ pub fn spawn<S: Batched>(socket: S, config: DriverConfig) -> std::io::Result<(Wr
         config.batch > 0,
         "invalid batch: expected at least 1, found 0"
     );
+    // Linux takes no more messages in a call
+    let batch = config.batch.min(1024);
+    let config = DriverConfig { batch, ..config };
     // It panics without the timers of the runtime, as the writer's task would later
     drop(tokio::time::sleep(Duration::ZERO));
     socket.options().set_nodelay(true)?;
