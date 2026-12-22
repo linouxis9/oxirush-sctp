@@ -3,6 +3,7 @@
 //! wait for room in the send buffer. No task receives, unless a test says so.
 
 use oxirush_sctp::*;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,11 +101,13 @@ async fn end(senders: Vec<Sender>, why: &str) {
     }
 }
 
-/// The peer shut its association down and reads nothing. A send that finds no room after that
-/// fails at once: on the endpoint, and on a socket that `peeloff` gave.
+/// The peer shuts its association down. A send at a full buffer fails at once, whether it began
+/// to wait before that or begins after it: on the endpoint, and on a socket that `peeloff`
+/// gave. Nobody receives. The peer, which has read nothing, then receives each message that a
+/// send accepted.
 #[tokio::test]
-async fn a_send_at_a_full_buffer_fails_after_a_shutdown_by_the_peer() {
-    for peeled in [false, true] {
+async fn a_shutdown_by_the_peer_ends_a_send_at_a_full_buffer() {
+    for (peeled, waits) in [(false, true), (false, false), (true, true), (true, false)] {
         let endpoint = endpoint();
         let (peer, association) = peer_of(&endpoint).await;
         let socket = peeled.then(|| endpoint.peeloff(association).unwrap());
@@ -121,22 +124,145 @@ async fn a_send_at_a_full_buffer_fails_after_a_shutdown_by_the_peer() {
                 socket.send_many(&messages).await.map(|_| ())
             }
         };
-        let mut waits = 0;
-        while waits < 3 {
+        let (mut full, mut accepted) = (0, 0);
+        while full < 3 {
             match tokio::time::timeout(Duration::from_millis(250), send(0)).await {
-                Ok(sent) => sent.unwrap(),
-                Err(_) => waits += 1,
+                Ok(sent) => {
+                    sent.unwrap();
+                    (full, accepted) = (0, accepted + 1);
+                }
+                Err(_) => full += 1,
             }
         }
-        peer.shutdown(std::net::Shutdown::Write).unwrap();
-        while !shuts_down() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        for kind in 0..3 {
-            let sent = tokio::time::timeout(WAIT, send(kind)).await;
-            let sent = sent.unwrap_or_else(|_| panic!("send {kind}, peeled {peeled}: no end"));
+        let shutdown = async {
+            if waits {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+        };
+        let sends = async {
+            while !waits && !shuts_down() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::join!(send(0), send(1), send(2))
+        };
+        let both = tokio::time::timeout(WAIT, async { tokio::join!(sends, shutdown) }).await;
+        let ((first, second, third), ()) =
+            both.unwrap_or_else(|_| panic!("peeled {peeled}, waits {waits}: no end"));
+        for sent in [first, second, third] {
             assert_eq!(sent.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
         }
+        let mut received = 0;
+        while let Some(message) = tokio::time::timeout(WAIT, peer.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            received += usize::from(matches!(message, NotificationOrData::Data(_)));
+        }
+        assert_eq!(received, accepted, "peeled {peeled}, waits {waits}");
+    }
+}
+
+/// Linux gives the notification of a shutdown late while a long message of another peer arrives in
+/// parts and nobody receives. A send that begins to wait after the shutdown fails all the same.
+#[tokio::test]
+async fn a_send_fails_after_a_shutdown_that_linux_does_not_tell() {
+    let endpoint = endpoint();
+    endpoint.options().set_recv_buffer_size(100_000).unwrap();
+    let (peer, association) = peer_of(&endpoint).await;
+    let (other, _) = peer_of(&endpoint).await;
+    // The endpoint has no room for the whole message, so it is readable once a part has come
+    let long = tokio::spawn(async move {
+        let sent = other.send(&[7; 150_000], SendOptions::new()).await;
+        (other, sent)
+    });
+    let mut readable = libc::pollfd {
+        fd: endpoint.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Safety: `readable` is one valid `pollfd`.
+    while unsafe { libc::poll(&mut readable, 1, 0) } == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    fill(&endpoint, association).await;
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    while endpoint.status(association).unwrap().state != ConnState::ShutdownReceived {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for kind in 0..3 {
+        let sent = tokio::time::timeout(WAIT, send_by(kind, &endpoint, association)).await;
+        let sent = sent.unwrap_or_else(|_| panic!("send {kind}: no end"));
+        assert_eq!(sent.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    let received = tokio::time::timeout(WAIT, endpoint.recv()).await.unwrap();
+    let NotificationOrData::Data(message) = received.unwrap() else {
+        panic!("not a message");
+    };
+    assert_eq!(message.payload.len(), 150_000);
+    long.await.unwrap().1.unwrap();
+}
+
+/// The crate subscribes an endpoint to `Event::Shutdown` for itself. A caller who subscribed
+/// gets the notification once, after the messages that the peer sent before it. Another caller
+/// does not get it, nor one who has unsubscribed.
+#[tokio::test]
+async fn a_shutdown_by_the_peer_is_passed_on_to_a_caller_who_asked() {
+    for (asked, peeled) in [
+        (1, false),
+        (0, false),
+        (2, false),
+        (1, true),
+        (0, true),
+        (2, true),
+    ] {
+        let endpoint = endpoint();
+        let events = [Event::Shutdown];
+        if asked > 0 {
+            endpoint.options().subscribe_events(&events).unwrap();
+        }
+        if asked > 1 {
+            endpoint.options().unsubscribe_events(&events).unwrap();
+        }
+        let (peer, association) = peer_of(&endpoint).await;
+        let socket = peeled.then(|| endpoint.peeloff(association).unwrap());
+        for index in 0..3 {
+            peer.send(&[index], SendOptions::new()).await.unwrap();
+        }
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        while peer.status().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The message of another peer comes after everything of this one
+        let last = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+        let last = last.connect(endpoint.local_addr().unwrap()).await.unwrap();
+        last.send(b"last", SendOptions::new()).await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let received = async {
+                match &socket {
+                    Some(socket) => socket.recv().await.unwrap(),
+                    None => Some(endpoint.recv().await.unwrap()),
+                }
+            };
+            match tokio::time::timeout(WAIT, received).await.unwrap() {
+                None => break,
+                Some(NotificationOrData::Data(message)) if message.payload == b"last" => break,
+                Some(NotificationOrData::Data(message)) => seen.push(message.payload[0]),
+                Some(NotificationOrData::Notification(Notification::Shutdown(shutdown))) => {
+                    assert_eq!(shutdown.assoc_id, association);
+                    seen.push(100);
+                }
+                Some(other) => panic!("{other:?}"),
+            }
+        }
+        let expected: &[u8] = if asked == 1 {
+            &[0, 1, 2, 100]
+        } else {
+            &[0, 1, 2]
+        };
+        assert_eq!(seen, expected, "asked {asked}, peeled {peeled}");
     }
 }
 

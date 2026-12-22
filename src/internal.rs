@@ -70,6 +70,9 @@ pub(crate) struct SocketCore {
     // caller, who has not asked for them: `recv` of a one-to-one socket, and the sends of an
     // endpoint that wait, learn of the end of an association through them.
     quiet_changes: AtomicBool,
+    // The same of the notification that the peer shuts an association down. The sends that wait
+    // learn of it through the notification if `tells_shutdown` is false.
+    quiet_shutdowns: AtomicBool,
     // The association came up while its changes were the crate's alone: the notification of
     // that, which comes first, is not passed on to a caller who subscribes to them later.
     quiet_comm_up: AtomicBool,
@@ -147,21 +150,45 @@ impl SocketCore {
     // Subscribes to the association changes for the crate alone. They make the socket
     // readable when an association ends. Linux reports an abort as an error alone otherwise,
     // which wakes `recv` of a one-to-one socket and not a caller of `poll_recv`, who waits for
-    // the socket to be readable; and it tells an endpoint nothing.
+    // the socket to be readable; and it tells an endpoint nothing. An endpoint subscribes to the
+    // shutdowns of the peers too, and the sockets that it peels off have its subscriptions.
     fn hear_of_the_end(&self) -> std::io::Result<()> {
-        if !sys::sctp_event_subscribed_internal(self.as_fd(), Event::Association)? {
-            sys::sctp_subscribe_event_internal(self.as_fd(), Event::Association, true)?;
-            self.quiet_changes.store(true, Ordering::Release);
+        for event in self.own_events() {
+            if !sys::sctp_event_subscribed_internal(self.as_fd(), *event)? {
+                sys::sctp_subscribe_event_internal(self.as_fd(), *event, true)?;
+                self.pass_on(*event, false);
+            }
         }
         Ok(())
     }
 
-    // Whether `notification` is not for the caller: an association change that the caller
-    // has not subscribed to, or the notification that the association came up, which came
-    // while it had not.
+    // The events that the crate has subscribed for itself.
+    fn own_events(&self) -> &'static [Event] {
+        if self.tells_shutdown {
+            &[Event::Association]
+        } else {
+            &[Event::Association, Event::Shutdown]
+        }
+    }
+
+    // Sets whether the caller gets the notifications of `event`, one of those that the crate may
+    // have for itself.
+    fn pass_on(&self, event: Event, on: bool) {
+        let quiet = match event {
+            Event::Shutdown => &self.quiet_shutdowns,
+            _ => &self.quiet_changes,
+        };
+        quiet.store(!on, Ordering::Release);
+    }
+
+    // Whether `notification` is not for the caller: an association change or a shutdown that
+    // the caller has not subscribed to, or the notification that the association came up,
+    // which came while it had not.
     fn quiet(&self, notification: &Notification) -> bool {
-        let Notification::AssociationChange(change) = notification else {
-            return false;
+        let change = match notification {
+            Notification::AssociationChange(change) => change,
+            Notification::Shutdown(_) => return self.quiet_shutdowns.load(Ordering::Acquire),
+            _ => return false,
         };
         if change.state == AssocChangeState::CommUp
             && self.quiet_comm_up.swap(false, Ordering::AcqRel)
@@ -181,6 +208,7 @@ impl SocketCore {
             max_message_size: AtomicUsize::new(DEFAULT_MAX_MESSAGE_SIZE),
             ends: Ends::default(),
             quiet_changes: AtomicBool::new(false),
+            quiet_shutdowns: AtomicBool::new(false),
             quiet_comm_up: AtomicBool::new(false),
             sending: Mutex::new(()),
             polled_wait: Mutex::new(Wait::default()),
@@ -304,6 +332,8 @@ impl SocketCore {
         self.set_max_message_size(parent.max_message_size());
         let quiet = parent.quiet_changes.load(Ordering::Acquire);
         self.quiet_changes.store(quiet, Ordering::Release);
+        let quiet = parent.quiet_shutdowns.load(Ordering::Acquire);
+        self.quiet_shutdowns.store(quiet, Ordering::Release);
         self.came_up();
     }
 
@@ -625,7 +655,9 @@ impl SocketCore {
         attempt: impl Fn() -> std::io::Result<R>,
     ) -> Poll<std::io::Result<R>> {
         // At a full buffer Linux says nothing of a shutdown to the send itself. If it does not
-        // close the read side either, the send asks each time that it finds no room
+        // close the read side either, the send asks each time that it finds no room: Linux
+        // gives the notification of the shutdown later while a long message of another peer
+        // arrives in parts, and a send that begins to wait must not depend on it
         let mut count = blocked.swap(0, Ordering::Relaxed);
         let mut asks = !self.tells_shutdown && count != 0;
         loop {
@@ -633,7 +665,7 @@ impl SocketCore {
             if self.io.is_writable(cx) {
                 return Poll::Pending;
             }
-            if self.style == SocketToAssociation::OneToMany {
+            if !self.tells_shutdown {
                 self.io.watch_changes();
             }
             let again = match wait.poll(&self.io, self.tells_shutdown, cx) {
@@ -813,6 +845,9 @@ impl SocketCore {
                     }
                     // The sends that wait to go to that association
                     Some(_) => self.io.wake_senders(),
+                    None if matches!(notification, Notification::Shutdown(_)) => {
+                        self.io.wake_senders();
+                    }
                     None => {}
                 }
                 return (!quiet).then_some(received);
@@ -973,25 +1008,15 @@ impl SocketCore {
     }
 
     pub(crate) fn subscribe_events(&self, events: &[Event], on: bool) -> std::io::Result<()> {
-        let changes = events.contains(&Event::Association);
-        if on {
-            sys::sctp_subscribe_events_internal(self.as_fd(), events, on)?;
-            if changes {
-                self.quiet_changes.store(false, Ordering::Release);
-            }
-            return Ok(());
-        }
-        // The association changes stay subscribed for the crate, and are no longer passed on.
-        if !changes {
-            return sys::sctp_subscribe_events_internal(self.as_fd(), events, on);
-        }
-        self.quiet_changes.store(true, Ordering::Release);
-        let others: Vec<Event> = events
+        // The crate's own events stay subscribed, and are passed on or not
+        let (own, others): (Vec<Event>, Vec<Event>) = events
             .iter()
-            .copied()
-            .filter(|event| *event != Event::Association)
-            .collect();
-        sys::sctp_subscribe_events_internal(self.as_fd(), &others, on)
+            .partition(|event| self.own_events().contains(event));
+        sys::sctp_subscribe_events_internal(self.as_fd(), &others, on)?;
+        for event in own {
+            self.pass_on(event, on);
+        }
+        Ok(())
     }
 
     // Sends `payload` with `options`, to `to` or to association `assoc_id`, which a one-to-one
@@ -1374,6 +1399,36 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// The sends of an endpoint that wait are tried again when a task receives the shutdown of a
+    /// peer, or the end of its association: they may have no descriptor to learn of it.
+    #[tokio::test]
+    async fn a_received_change_wakes_the_sends_that_wait() {
+        let core = SocketCore::new(libc::AF_INET, SocketToAssociation::OneToMany).unwrap();
+        let change = |state| {
+            Notification::AssociationChange(crate::AssociationChange {
+                state,
+                cause: 0,
+                outbound_streams: 0,
+                inbound_streams: 0,
+                assoc_id: 7,
+                info: Vec::new(),
+            })
+        };
+        for (notification, wakes) in [
+            (
+                Notification::Shutdown(crate::Shutdown { assoc_id: 7 }),
+                true,
+            ),
+            (change(AssocChangeState::ShutdownComplete), true),
+            (change(AssocChangeState::CommUp), false),
+        ] {
+            let before = core.io.count();
+            let message = NotificationOrData::Notification(notification);
+            assert!(core.note_received(Ok(Some(message))).is_none());
+            assert_eq!(core.io.count() != before, wakes);
+        }
     }
 
     /// A message is no sign of the end: it is passed on, on an endpoint and on a socket of one

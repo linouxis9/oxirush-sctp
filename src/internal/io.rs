@@ -15,9 +15,9 @@ pub(super) struct Io {
     // What a send that waits for room waits for beside it: a change after which the send must
     // be tried again. The kernel does not say each time that the socket is writable then.
     changed: Notify,
-    // The socket of an endpoint, registered again for a send that waits: a change of an
-    // association makes it readable. The send can then clear that it is readable, which `recv`
-    // relies on in `fd`.
+    // The socket of an endpoint, or one that it peeled off, registered again for a send that
+    // waits: a change of an association makes it readable. The send can then clear that it is
+    // readable, which `recv` relies on in `fd`.
     changes: OnceLock<AsyncFd<OwnedFd>>,
     // How many such changes there were, from 1. A send that finds no room compares it with what
     // it was before, once it waits.

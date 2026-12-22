@@ -69,7 +69,8 @@ Wrong results:
 
 - The crate needs Tokio 1.36.
 - `close` can take longer than before: it waits for the peer, up to its deadline.
-- An endpoint uses a second file descriptor once a `send` had to wait for room.
+- An endpoint, or a socket from `peeloff`, uses a second file descriptor once a `send` had to wait
+  for room.
 - The texts of the errors have one form: what was expected, then what was found. Their kinds do not
   change.
 

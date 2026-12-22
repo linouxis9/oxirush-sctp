@@ -26,31 +26,37 @@ fn event_enabled(socket: &impl AsRawFd, event: Event) -> bool {
 
 /// An event that the kernel refuses is not offered: every `Event` subscribes and
 /// unsubscribes, one by one and together. The association changes are always subscribed in the
-/// kernel, for the crate.
+/// kernel, for the crate, and so are the shutdowns of a one-to-many socket.
 #[tokio::test]
 async fn every_event_that_is_offered_can_be_subscribed() {
     let events = [
         Event::Association,
+        Event::Shutdown,
         Event::Address,
         Event::PeerError,
-        Event::Shutdown,
         Event::PartialDelivery,
         Event::SenderDry,
         Event::SendFailure,
     ];
-    let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
-    let crate_has = |event| event == Event::Association;
-    for event in events {
-        assert_eq!(event_enabled(&socket, event), crate_has(event), "{event:?}");
-        socket
-            .options()
-            .subscribe_events(&[event])
-            .unwrap_or_else(|error| panic!("{event:?}: {error}"));
-        assert!(event_enabled(&socket, event), "{event:?}");
-    }
-    socket.options().unsubscribe_events(&events).unwrap();
-    for event in events {
-        assert_eq!(event_enabled(&socket, event), crate_has(event), "{event:?}");
+    for (style, of_the_crate) in [
+        (SocketToAssociation::OneToOne, &events[..1]),
+        (SocketToAssociation::OneToMany, &events[..2]),
+    ] {
+        let socket = Socket::new_v4(style).unwrap();
+        for event in events {
+            let expected = of_the_crate.contains(&event);
+            assert_eq!(event_enabled(&socket, event), expected, "{event:?}");
+            socket
+                .options()
+                .subscribe_events(&[event])
+                .unwrap_or_else(|error| panic!("{event:?}: {error}"));
+            assert!(event_enabled(&socket, event), "{event:?}");
+        }
+        socket.options().unsubscribe_events(&events).unwrap();
+        for event in events {
+            let expected = of_the_crate.contains(&event);
+            assert_eq!(event_enabled(&socket, event), expected, "{event:?}");
+        }
     }
 }
 
