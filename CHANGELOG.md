@@ -39,6 +39,8 @@ Wrong results:
   `BrokenPipe`.
 - `connect` succeeds if the peer ends the association at once. It failed.
 - `close` skips an unread message that is too long. It failed with `InvalidData`.
+- `peeloff` leaves the association as it is if the process has too many open files. The association
+  ended.
 - `send` of a driver's `Writer` fails once the `Reader` has returned the end of the association. It
   returned `Ok` for messages that were then dropped.
 - `driver::spawn` panics on a runtime without timers. The driver accepted messages and sent none.
@@ -51,8 +53,10 @@ Wrong results:
 - The crate needs Tokio 1.36 and Linux 5.1. With Linux 5.0, an endpoint that subscribes to events gets
   those of later associations only.
 - `close` can take longer than before: it waits for the peer, up to its timeout.
-- An endpoint, or a socket from `peeloff`, uses a second file descriptor once a `send` had to wait
-  for room.
+- An endpoint uses two file descriptors. A socket from `peeloff` uses two once a `send` had to wait for
+  room.
+- Once a `send` had to wait for room, an endpoint receives notifications for itself. Call `recv`, even if
+  the peers send nothing.
 - The texts of the errors have one form: what was expected, then what was found. Their kinds do not
   change.
 

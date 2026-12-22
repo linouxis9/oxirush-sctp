@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 #[derive(Debug)]
@@ -19,6 +20,9 @@ pub(super) struct Io {
     // waits: a change of an association makes it readable. The send can then clear that it is
     // readable, which `recv` relies on in `fd`.
     changes: OnceLock<AsyncFd<OwnedFd>>,
+    // The runtime of `fd`, and so of `changes`: the send may wait on another one, whose end must
+    // not end it.
+    runtime: Handle,
     // How many such changes there were, from 1. A send that finds no room compares it with what
     // it was before, once it waits.
     count: AtomicU64,
@@ -31,6 +35,7 @@ impl Io {
             fd,
             changed: Notify::new(),
             changes: OnceLock::new(),
+            runtime: Handle::current(),
             count: AtomicU64::new(1),
         })
     }
@@ -53,15 +58,13 @@ impl Io {
     }
 
     /// Has the next waits of `wait_to_send` wait for the changes of the associations too.
-    /// Without a descriptor for it, a send learns of them when another task receives.
-    pub(super) fn watch_changes(&self) {
-        if self.changes.get().is_none()
-            && tokio::runtime::Handle::try_current().is_ok()
-            && let Ok(fd) = self.fd.get_ref().try_clone()
-            && let Ok(fd) = register(fd, Interest::READABLE)
-        {
+    pub(super) fn watch_changes(&self) -> std::io::Result<()> {
+        if self.changes.get().is_none() {
+            let _runtime = self.runtime.enter();
+            let fd = register(self.fd.get_ref().try_clone()?, Interest::READABLE)?;
             let _ = self.changes.set(fd);
         }
+        Ok(())
     }
 
     // Completes when a send that found no room may be taken, or fail, although the socket is

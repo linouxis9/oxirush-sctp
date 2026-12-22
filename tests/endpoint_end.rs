@@ -311,6 +311,36 @@ async fn an_endpoint_that_only_sends_leaves_nothing_unread() {
     }
 }
 
+/// A send may wait on another runtime than the one of its endpoint. When that ends, the sends that
+/// wait on the first one do not block its thread, and still hear of the end of the association.
+#[test]
+fn the_end_of_another_runtime_leaves_the_sends_that_wait() {
+    let new = || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().unwrap()
+    };
+    let (own, other) = (new(), new());
+    let (endpoint, peer, association) = own.block_on(async {
+        let endpoint = endpoint();
+        let (peer, association) = peer_of(&endpoint).await;
+        (endpoint, peer, association)
+    });
+    // The first send that finds no room waits here
+    other.block_on(fill(&endpoint, association));
+    drop(other);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        own.block_on(async {
+            let senders = waiting(&endpoint, association).await;
+            abort(peer);
+            end(senders, "an abort by the peer").await;
+        });
+        done.send(()).unwrap();
+    });
+    let finished = finished.recv_timeout(2 * WAIT);
+    finished.expect("the thread of the runtime is blocked, or the sends failed");
+}
+
 /// The peer aborts its association, the only one of the endpoint: Linux does not say that the
 /// socket is writable. The endpoint sends to a new peer after that.
 #[tokio::test]

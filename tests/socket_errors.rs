@@ -192,29 +192,59 @@ async fn a_message_longer_than_the_send_buffer_says_which_buffer() {
     );
 }
 
-/// At the limit of the descriptors of the process, a new socket is the error of the kernel.
-/// Run alone, in a process of its own (see `a_socket_past_the_limit_of_descriptors_fails`):
-/// the limit holds for every thread.
-#[test]
-#[ignore]
-fn at_the_limit_of_descriptors_a_socket_is_an_error() {
-    if std::env::var_os("SCTP_RS_TEST_FD_LIMIT").is_none() {
-        return;
-    }
-    // The lowest free descriptor becomes the limit: the next one is past it.
+/// Lets the process open `more` further descriptors, and none after them.
+fn limit_descriptors(more: libc::rlim_t) {
     // Safety: `dup` and `close` take a descriptor of the process, and `setrlimit` a limit.
     unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_max;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        // The lowest free one
         let lowest = libc::dup(0);
         assert!(lowest > 0, "{}", std::io::Error::last_os_error());
         libc::close(lowest);
-        let mut limit: libc::rlimit = std::mem::zeroed();
-        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
-        limit.rlim_cur = lowest as libc::rlim_t;
+        limit.rlim_cur = lowest as libc::rlim_t + more;
         assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
     }
-    // It fails before it would be registered with a runtime
-    let error = Socket::new_v4(SocketToAssociation::OneToOne).unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EMFILE), "{error}");
+}
+
+/// At the limit of the descriptors of the process, a new socket is the error of the kernel. An
+/// endpoint needs two. A `peeloff` that fails leaves the association, and what it has received.
+/// Run alone, in a process of its own (see `a_socket_past_the_limit_of_descriptors_fails`):
+/// the limit holds for every thread.
+#[tokio::test]
+#[ignore]
+async fn at_the_limit_of_descriptors_a_socket_is_an_error() {
+    if std::env::var_os("SCTP_RS_TEST_FD_LIMIT").is_none() {
+        return;
+    }
+    let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = socket.into_endpoint(1).unwrap();
+    let peer = Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
+    let peer = peer.connect(endpoint.local_addr().unwrap()).await.unwrap();
+    for message in [b"first", b"later"] {
+        peer.send(message, SendOptions::new()).await.unwrap();
+    }
+    let NotificationOrData::Data(first) = endpoint.recv().await.unwrap() else {
+        panic!("not the message of the peer")
+    };
+
+    limit_descriptors(0);
+    let socket = Socket::new_v4(SocketToAssociation::OneToOne).map(|_| ());
+    let peeled = endpoint.peeloff(first.assoc_id).map(|_| ());
+    limit_descriptors(1);
+    let two = Socket::new_v4(SocketToAssociation::OneToMany).map(|_| ());
+    for result in [socket, peeled, two] {
+        let error = result.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE), "{error}");
+    }
+    let peeled = endpoint.peeloff(first.assoc_id).unwrap();
+    let Some(NotificationOrData::Data(later)) = peeled.recv().await.unwrap() else {
+        panic!("not the message of the peer")
+    };
+    assert_eq!(later.payload, b"later");
 }
 
 #[test]

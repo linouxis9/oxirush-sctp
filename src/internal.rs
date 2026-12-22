@@ -180,7 +180,8 @@ impl SocketCore {
         if self.tells_shutdown {
             return;
         }
-        self.io.watch_changes();
+        // Without its descriptor, a send from a peeled-off socket hears of them when a task receives
+        let _ = self.io.watch_changes();
         if self.hear_of_the_end().is_ok_and(|begins| begins) {
             // An association may have ended since the sends that wait were tried
             self.io.wake_senders();
@@ -214,8 +215,12 @@ impl SocketCore {
     }
 
     fn register(fd: OwnedFd, style: SocketToAssociation) -> std::io::Result<Self> {
+        let io = Io::new(fd)?;
+        if style == SocketToAssociation::OneToMany {
+            io.watch_changes()?;
+        }
         Ok(Self {
-            io: Arc::new(Io::new(fd)?),
+            io: Arc::new(io),
             style,
             tells_shutdown: style == SocketToAssociation::OneToOne,
             receiving: Mutex::new(Receiving::default()),
@@ -386,6 +391,8 @@ impl SocketCore {
         }
         // The new socket has the subscriptions that this one has now
         let hears = lock(&self.hears);
+        // Linux ends the association if it finds no descriptor for the new socket: this fails before
+        drop(self.as_fd().try_clone_to_owned()?);
         let peeled = sys::sctp_peeloff_internal(self.as_fd(), assoc_id).map_err(|error| {
             // Linux's answer for an association that the endpoint does not have
             if error.raw_os_error() == Some(libc::EINVAL) {
