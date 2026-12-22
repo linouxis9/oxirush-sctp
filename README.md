@@ -436,9 +436,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   of an endpoint before one is whole. Make the buffer larger.
 - An endpoint that sends to many associations needs more CPU time for each
   message. `net.sctp.sndbuf_policy=1` avoids this too.
-- While its memory is short, the kernel of the receiver can lose the last message
-  of an association, if it is longer than a packet. It has acknowledged the
-  message by then, so both sides see a normal end.
+- While its memory is short, the receiving kernel can hold back a message that
+  is longer than a packet, and the later ordered ones of its stream. They come
+  with the next long message, or are lost at the end, which looks normal to both
+  sides. Shorter messages avoid this. Tested with Linux 6.1 and 7.4-rc7.
 
 ## Performance
 
