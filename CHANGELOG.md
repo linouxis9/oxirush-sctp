@@ -17,6 +17,7 @@ it. End it with the new `Writer::close`, which fails if a message was lost.
 
 - `close` of a driver's `Writer` ends the association once every message has arrived at the peer.
 - `shutdown` of an endpoint's `Writer` ends one association, after the messages that you queued for it.
+- `socket` of a driver's `Writer` gives access to the socket.
 
 ### Fixed
 

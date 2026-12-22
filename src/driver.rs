@@ -84,7 +84,6 @@ use crate::internal::lock;
 use crate::{AssociationId, ConnectedSocket, NotificationOrData, OneToManyEndpoint, SendOptions};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::marker::PhantomData;
 use std::net::Shutdown;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -415,7 +414,7 @@ struct Window {
 pub struct Writer<S> {
     shared: Arc<Shared>,
     ended: watch::Receiver<Ended>,
-    socket: PhantomData<fn() -> S>,
+    socket: Arc<S>,
 }
 
 impl<S> Clone for Writer<S> {
@@ -424,7 +423,7 @@ impl<S> Clone for Writer<S> {
         Self {
             shared: self.shared.clone(),
             ended: self.ended.clone(),
-            socket: PhantomData,
+            socket: self.socket.clone(),
         }
     }
 }
@@ -624,6 +623,38 @@ impl Writer<OneToManyEndpoint> {
 }
 
 impl<S> Writer<S> {
+    /// Returns the socket, for example to start an association of an endpoint, or to read a status.
+    ///
+    /// A message that you receive on it does not reach the [`Reader`].
+    ///
+    /// The socket stays open until the tasks have ended and you have dropped every writer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use oxirush_sctp::{Socket, SocketToAssociation};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
+    /// # let socket = Socket::new_v4(SocketToAssociation::OneToOne)?;
+    /// # socket.bind("127.0.0.1:0".parse().unwrap())?;
+    /// # let listener = socket.listen(5)?;
+    /// # let server = listener.local_addr()?;
+    /// use oxirush_sctp::driver::{self, DriverConfig};
+    /// use oxirush_sctp::SendOptions;
+    ///
+    /// let socket = Socket::new_v4(SocketToAssociation::OneToMany)?;
+    /// let (writer, _reader) = driver::spawn(socket.into_endpoint(5)?, DriverConfig::default())?;
+    /// let id = writer.socket().connect(&[server])?;
+    /// writer.send(id, b"hello".to_vec(), SendOptions::new()).await?;
+    /// # let (server, _) = listener.accept().await?;
+    /// # assert!(server.recv().await?.is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn socket(&self) -> &S {
+        &self.socket
+    }
+
     async fn queue(
         &self,
         assoc_id: AssociationId,
@@ -869,7 +900,8 @@ impl Reader {
 ///
 /// It also turns on [`set_nodelay`][crate::SocketOptions::set_nodelay].
 ///
-/// Set the options and subscribe to events before you call it: the driver keeps the socket.
+/// Set the options and subscribe to events before you call it. The driver keeps the socket, and
+/// [`Writer::socket`] gives access to it.
 ///
 /// Call [`Writer::close`] at the end. If you drop the reader and every writer instead, the socket is
 /// closed once the queue is sent, and the peer may not receive the last messages. See
@@ -928,7 +960,7 @@ pub fn spawn<S: Batched>(socket: S, config: DriverConfig) -> std::io::Result<(Wr
     let writer = Writer {
         shared,
         ended: receiver,
-        socket: PhantomData,
+        socket,
     };
     Ok((writer, Reader { received: rx }))
 }
@@ -1340,11 +1372,12 @@ mod tests {
 
     const CEILING: Duration = Duration::from_millis(100);
 
-    fn writer(config: DriverConfig) -> Writer<ConnectedSocket> {
+    // A writer without a task, and without a socket
+    fn writer(config: DriverConfig) -> Writer<()> {
         Writer {
             shared: Arc::new(Shared::new(config)),
             ended: watch::channel(None).1,
-            socket: PhantomData,
+            socket: Arc::new(()),
         }
     }
 
@@ -1575,9 +1608,11 @@ mod tests {
         };
         let writer = writer(config);
         for _ in 0..3 {
-            writer.try_send(vec![0; 30], SendOptions::new()).unwrap();
+            writer
+                .try_queue(0, vec![0; 30], SendOptions::new())
+                .unwrap();
         }
-        let full = writer.try_send(vec![0; 30], SendOptions::new());
+        let full = writer.try_queue(0, vec![0; 30], SendOptions::new());
         assert!(matches!(full, Err(SendError::Full)), "{full:?}");
         let lost = Queued {
             permits: 30,
@@ -1587,7 +1622,9 @@ mod tests {
         let overload = writer.overload();
         let counts = (overload.queued, overload.queued_octets);
         assert_eq!((counts, overload.sent, overload.failed), ((1, 30), 1, 1));
-        writer.try_send(vec![0; 70], SendOptions::new()).unwrap();
+        writer
+            .try_queue(0, vec![0; 70], SendOptions::new())
+            .unwrap();
     }
 
     /// The writer's task sends what is queued, and waits for more when it has sent all: one
@@ -1644,9 +1681,9 @@ mod tests {
         let writer = writer(DriverConfig::default());
         writer.shared.overloaded.store(true, Ordering::Release);
         assert!(!writer.overload().overloaded);
-        writer.try_send(vec![1], SendOptions::new()).unwrap();
+        writer.try_queue(0, vec![1], SendOptions::new()).unwrap();
         assert!(writer.overload().overloaded);
-        let refused = writer.try_send(vec![2, 3], SendOptions::new());
+        let refused = writer.try_queue(0, vec![2, 3], SendOptions::new());
         assert!(matches!(refused, Err(SendError::Overloaded)), "{refused:?}");
         let overload = writer.overload();
         assert_eq!((overload.refused, overload.refused_octets), (1, 2));
@@ -1661,15 +1698,21 @@ mod tests {
             ..Default::default()
         };
         let writer = writer(config);
-        writer.try_send(vec![0; 80], SendOptions::new()).unwrap();
+        writer
+            .try_queue(0, vec![0; 80], SendOptions::new())
+            .unwrap();
         assert_eq!(writer.overload().queued_octets, 80);
-        let full = writer.try_send(vec![0; 80], SendOptions::new());
+        let full = writer.try_queue(0, vec![0; 80], SendOptions::new());
         assert!(matches!(full, Err(SendError::Full)), "{full:?}");
-        writer.try_send(vec![0; 20], SendOptions::new()).unwrap();
+        writer
+            .try_queue(0, vec![0; 20], SendOptions::new())
+            .unwrap();
         assert_eq!(writer.overload().queued_octets, 100);
 
         let writer = self::writer(config);
-        writer.try_send(vec![0; 500], SendOptions::new()).unwrap();
+        writer
+            .try_queue(0, vec![0; 500], SendOptions::new())
+            .unwrap();
         assert_eq!(writer.overload().queued_octets, 100);
     }
 
@@ -1679,7 +1722,7 @@ mod tests {
         let writer = writer(DriverConfig::default());
         *writer.shared.closed.lock().unwrap() =
             Some((std::io::ErrorKind::ConnectionReset, "reset".into()));
-        match writer.try_send(Vec::new(), SendOptions::new()) {
+        match writer.try_queue(0, Vec::new(), SendOptions::new()) {
             Err(SendError::Closed(error)) => {
                 assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
                 assert_eq!(error.to_string(), "reset");
