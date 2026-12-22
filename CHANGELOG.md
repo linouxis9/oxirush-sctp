@@ -52,7 +52,7 @@ Wrong results:
 - `driver::spawn` panics on a runtime without timers. The driver accepted messages and sent none.
 - A driver compares `DriverConfig::ceiling` with the exact time that a message waited. It rounded the
   time up first.
-- An accepted or peeled-off IPv4 socket has the DSCP of its parent before Linux 6.19 too.
+- An accepted or peeled-off socket has the DSCP of its parent before Linux 6.19 too.
 
 ### Changed
 

@@ -291,37 +291,6 @@ async fn the_highest_dscp_is_taken() {
     assert_eq!(socket.options().dscp().unwrap(), 63);
 }
 
-/// An accepted socket and a peeled-off one have the DSCP of the socket that they come from.
-/// Linux gives them that of IPv6 alone before its version 6.19.
-#[tokio::test]
-async fn an_accepted_and_a_peeled_off_socket_have_the_dscp() {
-    let bound = |style| {
-        let socket = Socket::new_v4(style).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        socket.options().set_dscp(46).unwrap();
-        socket
-    };
-    let client = || Socket::new_v4(SocketToAssociation::OneToOne).unwrap();
-
-    let listener = bound(SocketToAssociation::OneToOne).listen(1).unwrap();
-    let address = listener.local_addr().unwrap();
-    let _client = client().connect(address).await.unwrap();
-    let (accepted, _) = listener.accept().await.unwrap();
-    assert_eq!(accepted.options().dscp().unwrap(), 46);
-
-    let endpoint = bound(SocketToAssociation::OneToMany)
-        .into_endpoint(1)
-        .unwrap();
-    let address = endpoint.local_addr().unwrap();
-    let client = client().connect(address).await.unwrap();
-    client.send(b"a", SendOptions::new()).await.unwrap();
-    let NotificationOrData::Data(message) = endpoint.recv().await.unwrap() else {
-        panic!("not a message");
-    };
-    let peeled = endpoint.peeloff(message.assoc_id).unwrap();
-    assert_eq!(peeled.options().dscp().unwrap(), 46);
-}
-
 /// An endpoint holds 4 MiB of a message by default.
 #[tokio::test]
 async fn the_limit_of_an_endpoint_by_default() {

@@ -308,3 +308,39 @@ async fn reuseaddr_allows_binding_a_bound_address() {
     with.options().set_reuseaddr(true).unwrap();
     with.bind(address).unwrap();
 }
+
+/// An accepted socket and a peeled-off one have the DSCP of the socket that they come from, also
+/// with a Linux before 6.19, which copies only a part of it.
+#[tokio::test]
+async fn an_accepted_and_a_peeled_off_socket_have_the_dscp() {
+    for new in [Socket::new_v4, Socket::new_v6] {
+        let bound = |style| {
+            let socket = new(style).unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket.options().set_dscp(46).unwrap();
+            socket
+        };
+        let client = || new(SocketToAssociation::OneToOne).unwrap();
+
+        let listener = bound(SocketToAssociation::OneToOne).listen(1).unwrap();
+        let address = listener.local_addr().unwrap();
+        let _client = client().connect(address).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+
+        let endpoint = bound(SocketToAssociation::OneToMany);
+        let endpoint = endpoint.into_endpoint(1).unwrap();
+        let address = endpoint.local_addr().unwrap();
+        let client = client().connect(address).await.unwrap();
+        client.send(b"a", SendOptions::new()).await.unwrap();
+        let NotificationOrData::Data(message) = endpoint.recv().await.unwrap() else {
+            panic!("not a message");
+        };
+        let peeled = endpoint.peeloff(message.assoc_id).unwrap();
+        for socket in [accepted, peeled] {
+            assert_eq!(socket.options().dscp().unwrap(), 46);
+            // Over IPv4, which a socket of IPv6 carries too. The last two bits are Linux's own
+            let class = getsockopt_int(socket.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TOS);
+            assert_eq!(class >> 2, 46);
+        }
+    }
+}

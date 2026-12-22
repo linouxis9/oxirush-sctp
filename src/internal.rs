@@ -357,13 +357,17 @@ impl SocketCore {
     }
 
     // The settings of `parent`, which accepted this association or had it. Linux has given it
-    // the subscriptions of `parent`, but not its DSCP over IPv4 before Linux 6.19.
+    // the subscriptions of `parent`. Before its version 6.19 it does not give it the DSCP, but for
+    // that of IPv6 when `parent` is a listener.
     fn inherit(&self, parent: &Self) -> std::io::Result<()> {
-        // Safety: every value is a valid `c_int`.
-        let class: libc::c_int =
-            unsafe { sys::getsockopt(parent.as_fd(), libc::IPPROTO_IP, libc::IP_TOS, 0)? };
-        if class != 0 {
-            sys::setsockopt(self.as_fd(), libc::IPPROTO_IP, libc::IP_TOS, &class)?;
+        let v6 = sys::socket_domain(self.as_fd())? == libc::AF_INET6;
+        let v6 = v6.then_some((libc::IPPROTO_IPV6, libc::IPV6_TCLASS));
+        for (level, name) in v6.into_iter().chain([(libc::IPPROTO_IP, libc::IP_TOS)]) {
+            // Safety: every value is a valid `c_int`.
+            let class: libc::c_int = unsafe { sys::getsockopt(parent.as_fd(), level, name, 0)? };
+            if class != 0 {
+                sys::setsockopt(self.as_fd(), level, name, &class)?;
+            }
         }
         self.set_max_message_size(parent.max_message_size());
         let quiet = parent.quiet_changes.load(Ordering::Acquire);
