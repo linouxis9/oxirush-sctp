@@ -49,6 +49,8 @@ Wrong results:
   ended.
 - `send` of a driver's `Writer` fails once the `Reader` has returned the end of the association. It
   returned `Ok` for messages that were then dropped. It fails after the end of the driver's runtime too.
+- A driver sends a message again if Linux has no memory for it. It ended the association and dropped the
+  messages in its queue.
 - `driver::spawn` panics on a runtime without timers. The driver accepted messages and sent none.
 - A driver compares `DriverConfig::ceiling` with the exact time that a message waited. It rounded the
   time up first.

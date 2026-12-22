@@ -1284,16 +1284,21 @@ async fn send_queued<S: Batched>(
                 .saturating_sub(interval.start.elapsed())
                 .max(Duration::from_millis(1));
             match tokio::time::timeout(left, send).await {
-                Ok(sent) => break sent,
-                // The socket takes nothing for an interval: the queue stands as long as its
-                // first message waits, which the interval counts.
-                Err(_) => {
-                    let now = Instant::now();
-                    if let Some(oldest) = batch.iter().map(|(_, message)| message.since).min() {
-                        interval.record(now.saturating_duration_since(oldest));
-                    }
-                    close_interval(shared, &mut interval, now, false);
+                // Linux has no memory for the message now, and may have it soon
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+                    tokio::time::sleep(left.min(Duration::from_millis(10))).await;
                 }
+                Ok(sent) => break sent,
+                Err(_) => {}
+            }
+            // The socket takes nothing for an interval: the queue stands as long as its first
+            // message waits, which the interval counts.
+            let now = Instant::now();
+            if now.duration_since(interval.start) >= config.interval {
+                if let Some(oldest) = batch.iter().map(|(_, message)| message.since).min() {
+                    interval.record(now.saturating_duration_since(oldest));
+                }
+                close_interval(shared, &mut interval, now, false);
             }
         };
         let now = Instant::now();
