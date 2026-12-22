@@ -54,21 +54,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Installation
 
+Version 0.2.1 is not released yet. Until then, take it from Git:
+
 ```toml
 [dependencies]
-oxirush-sctp = "0.2"
+oxirush-sctp = { git = "https://github.com/linouxis9/oxirush-sctp" }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
 The crate needs Linux 5.1 (5.5 for `Event::SendFailure`), Rust 1.88 and Tokio
 1.36, or later.
-
-`Writer::close` and `Writer::shutdown` of the driver are not in version 0.2.0.
-Until the next version, take the crate from this repository:
-
-```toml
-oxirush-sctp = { git = "https://github.com/linouxis9/oxirush-sctp" }
-```
 
 The protocol runs in the kernel. If `Socket::new_v4` fails with "Protocol not
 supported", load it with `sudo modprobe sctp`.

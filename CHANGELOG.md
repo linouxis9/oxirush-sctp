@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - unreleased
 
 Version 0.2.0 can lose messages in these calls. This is fixed:
 
