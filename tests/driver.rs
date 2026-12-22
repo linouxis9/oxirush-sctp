@@ -341,6 +341,34 @@ async fn a_batch_of_0_messages_is_refused() {
     let _ = driver::spawn(client, config);
 }
 
+/// A writer whose task went with its runtime accepts nothing more, and counts what was queued as
+/// failed, also what the task had taken from the queue.
+#[test]
+fn the_end_of_the_runtime_closes_the_writer() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (writer, _peer) = runtime.block_on(async {
+        let (client, peer) = pair_with_small_buffers().await;
+        let (writer, _) = driver::spawn(client, never_overloaded()).unwrap();
+        for index in 0..100 {
+            let sent = writer.send(numbered(index).repeat(5), SendOptions::new());
+            sent.await.unwrap();
+        }
+        (writer, peer)
+    });
+    drop(runtime);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let sent = tokio::time::timeout(WAIT, writer.send(vec![1], SendOptions::new())).await;
+        let sent = sent.expect("a send to a task that is gone waits");
+        assert!(matches!(sent, Err(SendError::Closed(_))), "{sent:?}");
+        let state = writer.overload();
+        assert_eq!((state.queued, state.queued_octets), (0, 0), "{state:?}");
+        assert_eq!(state.sent + state.failed, 100, "{state:?}");
+        assert!(state.failed > 0, "{state:?}");
+        let error = writer.close(WAIT).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    });
+}
+
 /// The driver needs the timers of the runtime: `spawn` says so, not a task that nobody sees.
 #[test]
 #[should_panic(expected = "timers are disabled")]
@@ -352,8 +380,6 @@ fn a_driver_does_not_start_without_timers() {
     });
 }
 
-/// An endpoint, and a peer that has an association with it, whose ID at the endpoint the
-/// first message gives.
 /// What the peer sent before it aborted passes through the reader, and the error after it.
 #[tokio::test]
 async fn the_reader_passes_on_the_messages_before_an_abort() {
@@ -377,6 +403,8 @@ async fn the_reader_passes_on_the_messages_before_an_abort() {
     assert!(ended.is_none());
 }
 
+/// An endpoint, and a peer that has an association with it, whose ID at the endpoint the
+/// first message gives.
 async fn endpoint_and_peer() -> (OneToManyEndpoint, ConnectedSocket, AssociationId) {
     let socket = Socket::new_v4(SocketToAssociation::OneToMany).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();

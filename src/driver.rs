@@ -68,7 +68,7 @@
 //!
 //! - The association does not have the stream of the message.
 //! - The message is longer than the send buffer of the socket.
-//! - The association has ended.
+//! - The association has ended, or the runtime of the driver.
 //!
 //! [`Overload::failed`] counts the dropped messages, and [`Writer::close`] fails after one.
 //!
@@ -563,7 +563,7 @@ impl Writer<ConnectedSocket> {
         match self.ended.wait_for(Option::is_some).await {
             Ok(ended) => ended.clone().unwrap_or(Ok(())),
             // The runtime of the task was shut down
-            Err(_) => Err((kind, "the task of the writer is gone".into())),
+            Err(_) => Err((kind, TASK_IS_GONE.into())),
         }
         .map_err(error_of)
     }
@@ -923,7 +923,8 @@ pub fn spawn<S: Batched>(socket: S, config: DriverConfig) -> std::io::Result<(Wr
     let shared = Arc::new(Shared::new(config));
     let (tx, rx) = mpsc::channel(config.reader_capacity.max(1));
     let reading = tokio::spawn(read(socket.clone(), tx, shared.clone()));
-    tokio::spawn(write(socket, shared.clone(), reading, ended));
+    let stopped = Stopped(shared.clone());
+    tokio::spawn(write(socket.clone(), stopped, reading, ended));
     let writer = Writer {
         shared,
         ended: receiver,
@@ -1107,19 +1108,38 @@ impl Pending {
     }
 }
 
+const TASK_IS_GONE: &str = "the task of the writer is gone";
+
+// Fails what is queued when the writer's task ends in another way than its own: a panic, or the
+// end of its runtime. Nothing is left otherwise.
+struct Stopped(Arc<Shared>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let shared = &self.0;
+        shared.close((std::io::ErrorKind::BrokenPipe, TASK_IS_GONE.into()));
+        lock(&shared.queue).clear();
+        // The task had taken some of them from the queue
+        let left = shared.length.swap(0, Ordering::AcqRel);
+        shared.failed.fetch_add(left as u64, Ordering::Relaxed);
+        shared.octets.store(0, Ordering::Relaxed);
+    }
+}
+
 // The writer's task, up to its end: the last writer has gone, the association has ended, or a
 // writer has closed.
 async fn write<S: Batched>(
     socket: Arc<S>,
-    shared: Arc<Shared>,
+    stopped: Stopped,
     reading: JoinHandle<()>,
     ended: watch::Sender<Ended>,
 ) {
+    let shared = &*stopped.0;
     let mut pending = Pending::default();
     let mut batch = Vec::with_capacity(shared.config.batch);
     let result = {
         let core = socket.options().core;
-        let mut sending = pin!(send_queued(&*socket, &shared, &mut pending, &mut batch));
+        let mut sending = pin!(send_queued(&*socket, shared, &mut pending, &mut batch));
         // Without a reader, what the peer sends would fill the receive buffer. A peer that finds
         // no room may stop reading, and the association does not end before it has sent all.
         let mut discarding = pin!(async {
@@ -1154,7 +1174,7 @@ async fn write<S: Batched>(
         lost.extend(pending.drain());
         lost.extend(lock(&shared.queue).drain(..));
         shared.left(0, 0, &lost);
-        set_overload(&shared, false);
+        set_overload(shared, false);
         // The peer may still take what the socket holds: the association ends then
         let _ = socket.options().core.shutdown(Shutdown::Write);
     }

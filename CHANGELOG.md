@@ -44,7 +44,7 @@ Wrong results:
 - `peeloff` leaves the association as it is if the process has too many open files. The association
   ended.
 - `send` of a driver's `Writer` fails once the `Reader` has returned the end of the association. It
-  returned `Ok` for messages that were then dropped.
+  returned `Ok` for messages that were then dropped. It fails after the end of the driver's runtime too.
 - `driver::spawn` panics on a runtime without timers. The driver accepted messages and sent none.
 - A driver compares `DriverConfig::ceiling` with the exact time that a message waited. It rounded the
   time up first.
